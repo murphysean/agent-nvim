@@ -7,6 +7,16 @@ function M.check()
   local plugin = require("agent-nvim")
   vim.health.info("Version: " .. plugin.version)
 
+  -- MCP protocol revisions
+  local protocol = require("agent-nvim.mcp.protocol")
+  local versions = protocol.supported_versions()
+  vim.health.info("MCP protocol: " .. versions[1] .. " (supported: " .. table.concat(versions, ", ") .. ")")
+  if protocol.protocol_2026_enabled() then
+    vim.health.ok("Stateless 2026-07-28 support enabled (server/discover, per-request _meta)")
+  else
+    vim.health.warn("Stateless 2026-07-28 support disabled (config.protocol_2026 = false)")
+  end
+
   -- Server status
   local server = require("agent-nvim.server")
   if server.is_running() then

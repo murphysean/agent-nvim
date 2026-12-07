@@ -1,5 +1,5 @@
 local M = {}
-M.version = "1.1.0"
+M.version = require("agent-nvim.version")
 
 M.config = {
   host = "127.0.0.1",
@@ -11,6 +11,12 @@ M.config = {
   allow_code_execution = true,
   review_edits = true,
   log_level = "info",
+  -- MCP protocol eras. Legacy revisions (2025-11-25 and older) handshake with
+  -- `initialize` and are served per HTTP session. The 2026-07-28 revision is
+  -- stateless: every request carries its own `_meta`, and `server/discover`
+  -- replaces the handshake. Both are served on the same endpoint; set this to
+  -- false to advertise and serve only the legacy revisions.
+  protocol_2026 = true,
   -- ACP chat: spawn config for the agent. Set to nil to disable.
   -- No `--with-builtin` is passed: the agent gets ONLY the nvim tools exposed
   -- through the agent-nvim MCP bridge (no developer/editor/shell builtins).
@@ -292,7 +298,7 @@ function M.setup(opts)
       id = 1,
       method = "initialize",
       params = {
-        protocolVersion = "2025-03-26",
+        protocolVersion = require("agent-nvim.mcp.protocol").LATEST_LEGACY_PROTOCOL_VERSION,
         capabilities = {},
         clientInfo = { name = "mcp-bridge-test", version = "1" },
       },

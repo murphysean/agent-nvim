@@ -13,16 +13,27 @@ local bound_port = nil
 local bound_host = nil
 local auth_token = nil
 
+--- An Origin header is only acceptable when it names this machine. Absent
+--- Origin means a non-browser client (curl, SDK) and is allowed. This guards
+--- against DNS-rebinding: a hostile page always carries an Origin.
+local function is_origin_allowed(request)
+  local origin = request and request.headers and request.headers["origin"] or ""
+  if origin == "" then
+    return true
+  end
+  return origin:find("^https?://localhost[:/]") ~= nil or origin:find("^https?://127%.0%.0%.1[:/]") ~= nil
+end
+
 local function get_cors_headers(request)
   local origin = request and request.headers and request.headers["origin"] or ""
-  local allowed = origin == ""
-    or origin:find("^https?://localhost[:/]") ~= nil
-    or origin:find("^https?://127%.0%.0%.1[:/]") ~= nil
+  local allowed = is_origin_allowed(request)
 
   return {
     ["Access-Control-Allow-Origin"] = allowed and (origin ~= "" and origin or "http://localhost") or "http://localhost",
     ["Access-Control-Allow-Methods"] = "POST, GET, DELETE, OPTIONS",
-    ["Access-Control-Allow-Headers"] = "Content-Type, Mcp-Session-Id",
+    -- 2026-07-28 mirrors request metadata into headers; legacy clients use
+    -- Mcp-Session-Id. Both must survive preflight.
+    ["Access-Control-Allow-Headers"] = "Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
     ["Access-Control-Expose-Headers"] = "Mcp-Session-Id",
     ["Vary"] = "Origin",
   }
@@ -41,6 +52,18 @@ end
 
 local function handle_request(request, conn)
   local cors = get_cors_headers(request)
+
+  if not is_origin_allowed(request) then
+    conn:respond(
+      403,
+      merge_headers(cors, { ["Content-Type"] = "application/json" }),
+      json.encode({
+        jsonrpc = "2.0",
+        error = { code = -32600, message = "Forbidden: invalid Origin header" },
+      })
+    )
+    return
+  end
 
   if request.method == "OPTIONS" then
     conn:respond(204, cors, "")
@@ -134,6 +157,59 @@ local function handle_request(request, conn)
   end
 
   -- POST /mcp — JSON-RPC request
+  --
+  -- Dual-era server: a request carrying modern per-request `_meta` is served
+  -- statelessly under 2026-07-28 (no session, no Mcp-Session-Id), anything
+  -- else uses the legacy initialize/session model. See
+  -- mcp/protocol.lua#detect_era.
+  local msg = json.decode(request.body)
+  local modern = msg ~= nil and protocol.detect_era(msg) == "modern"
+
+  if modern then
+    local invalid = protocol.validate_modern_request(msg, request.headers)
+    if invalid then
+      conn:respond(
+        invalid.status,
+        merge_headers(cors, { ["Content-Type"] = "application/json" }),
+        protocol.error_response((msg and msg.id) or vim.NIL, invalid.code, invalid.message, invalid.data)
+      )
+      return
+    end
+
+    local function send_modern(response_body, status)
+      if not conn:is_alive() then
+        return
+      end
+      conn:respond(
+        status or 200,
+        merge_headers(cors, {
+          ["Content-Type"] = "application/json",
+        }),
+        response_body
+      )
+    end
+
+    local ctx = {
+      era = "modern",
+      respond = send_modern,
+      protocol_version = msg.params._meta[protocol.META_PROTOCOL_VERSION],
+    }
+
+    local response_body, status = protocol.handle(msg, registry, ctx)
+
+    if response_body == "async" then
+      return
+    end
+
+    if not response_body then
+      conn:respond(202, cors, "")
+      return
+    end
+
+    send_modern(response_body, status)
+    return
+  end
+
   local session_id = request.headers["mcp-session-id"]
 
   if session_id then
@@ -156,7 +232,7 @@ local function handle_request(request, conn)
     sessions.create(nil, session_id)
   end
 
-  local function send_response(response_body)
+  local function send_response(response_body, status)
     if not conn:is_alive() then
       return
     end
@@ -164,10 +240,16 @@ local function handle_request(request, conn)
       ["Content-Type"] = "application/json",
       ["Mcp-Session-Id"] = session_id,
     })
-    conn:respond(200, headers, response_body)
+    conn:respond(status or 200, headers, response_body)
   end
 
-  local response_body = protocol.handle_jsonrpc(request.body, registry, session_id, send_response)
+  local ctx = {
+    era = "legacy",
+    session_id = session_id,
+    respond = send_response,
+  }
+
+  local response_body, status = protocol.handle(msg, registry, ctx)
 
   if response_body == "async" then
     return
@@ -178,7 +260,7 @@ local function handle_request(request, conn)
     return
   end
 
-  send_response(response_body)
+  send_response(response_body, status)
 end
 
 function M.start(host, port)

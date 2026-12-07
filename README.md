@@ -416,8 +416,22 @@ goose configure
 
 - **Endpoint:** `http://127.0.0.1:3000/mcp`
 - **Transport:** Streamable HTTP (POST for JSON-RPC, GET for SSE notifications)
-- **Protocol version:** 2025-03-26
+- **Protocol versions:** dual-era — `2026-07-28` (stateless) plus `2025-11-25`, `2025-06-18`, `2025-03-26` (initialize handshake)
 - **No authentication required** (localhost only)
+
+Dual-era dispatch: a request whose `params._meta` carries
+`io.modelcontextprotocol/protocolVersion` is served statelessly under
+`2026-07-28` — no session, no `Mcp-Session-Id`, `server/discover`, `resultType`
+on every result, `ttlMs`/`cacheScope` on cacheable results, and
+`MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` headers validated against the
+body. An `initialize` request selects the legacy lifecycle and negotiates
+within the 2025 revisions, echoing the client's version when supported and
+answering `2025-11-25` otherwise. Disable the modern era with
+`protocol_2026 = false` if you only want the handshake-based behaviour.
+
+Not yet implemented for modern clients: `subscriptions/listen` (change
+notifications) and Multi Round-Trip Requests for sampling/elicitation, so the
+server advertises no `resources.subscribe` capability to them.
 
 ## MCP Capabilities
 
