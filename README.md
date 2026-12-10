@@ -429,19 +429,31 @@ within the 2025 revisions, echoing the client's version when supported and
 answering `2025-11-25` otherwise. Disable the modern era with
 `protocol_2026 = false` if you only want the handshake-based behaviour.
 
-Not yet implemented for modern clients: `subscriptions/listen` (change
-notifications) and Multi Round-Trip Requests for sampling/elicitation, so the
-server advertises no `resources.subscribe` capability to them.
+Not yet implemented for modern clients: Multi Round-Trip Requests
+(`input_required`) for sampling/elicitation. Sampling, roots, and `ping` are
+deprecated there (SEP-2577); legacy clients keep them.
+
+Change notifications for modern clients ride `subscriptions/listen`: the reply
+to that request *is* the stream. The server acknowledges the requested filter
+first (`notifications/subscriptions/acknowledged`), then tags every message
+with `_meta["io.modelcontextprotocol/subscriptionId"]` = the listen request's
+id, honours only the filter fields the client asked for
+(`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`,
+`resourceSubscriptions`), keeps the stream warm with SSE comments, and ends it
+with a `resultType: "complete"` result on shutdown. Closing the stream
+cancels the subscription. Progress notifications ride the request's own
+response stream the same way: a modern request carrying `progressToken` is
+answered with SSE rather than plain JSON.
 
 ## MCP Capabilities
 
 | Capability   | Status | Notes |
 |-------------|--------|-------|
 | Tools        | 43 tools | Full editor control |
-| Resources    | 17 static + 3 templates | Live editor state with auto-subscriptions |
+| Resources    | 17 static + 3 templates | Live editor state; `resources/subscribe` (legacy) or `subscriptions/listen` (2026-07-28) |
 | Prompts      | 8 prompts | Neovim-specific agent workflows |
 | Completions  | Supported | Autocomplete for resource URIs and prompt args |
-| Logging      | Supported | Editor events broadcast to connected clients |
+| Logging      | Supported (legacy) | Editor events broadcast to connected clients; removed from 2026-07-28 |
 | Progress     | Supported | Real-time status during edit review (awaiting, reviewing, editing) |
 | Roots        | Supported | Stores client-declared project roots |
 | Sampling     | Supported | AI completion, explain, fix, refactor, review |

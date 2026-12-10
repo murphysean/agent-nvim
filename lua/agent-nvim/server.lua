@@ -2,6 +2,7 @@ local http = require("agent-nvim.http")
 local json = require("agent-nvim.json")
 local protocol = require("agent-nvim.mcp.protocol")
 local registry = require("agent-nvim.mcp.registry")
+local subscriptions = require("agent-nvim.mcp.subscriptions")
 local sessions = require("agent-nvim.sessions")
 local events = require("agent-nvim.events")
 local lockfile = require("agent-nvim.lockfile")
@@ -176,8 +177,29 @@ local function handle_request(request, conn)
       return
     end
 
+    -- 2026-07-28 answers a request on its own response stream when the client
+    -- wants progress or opens a subscription, so the response shape is decided
+    -- lazily: JSON by default, SSE once something needs to be streamed.
+    local stream_started = false
+
+    local function ensure_stream()
+      if stream_started then
+        return
+      end
+      stream_started = true
+      conn:start_sse(merge_headers(cors, {
+        -- Proxies that buffer responses would hold every notification back.
+        ["X-Accel-Buffering"] = "no",
+      }))
+    end
+
     local function send_modern(response_body, status)
       if not conn:is_alive() then
+        return
+      end
+      if stream_started then
+        conn:send_sse_event("message", response_body)
+        conn:close()
         return
       end
       conn:respond(
@@ -189,20 +211,68 @@ local function handle_request(request, conn)
       )
     end
 
+    local sink = {
+      start = ensure_stream,
+      send = function(payload)
+        if not conn:is_alive() then
+          return false
+        end
+        ensure_stream()
+        conn:send_sse_event("message", payload)
+        return true
+      end,
+      comment = function(text)
+        conn:send_sse_comment(text)
+      end,
+      close = function()
+        conn:close()
+      end,
+      is_alive = function()
+        return conn:is_alive()
+      end,
+    }
+
+    local progress_count = 0
+
     local ctx = {
       era = "modern",
       respond = send_modern,
       protocol_version = msg.params._meta[protocol.META_PROTOCOL_VERSION],
+      open_subscription = function(id, filter)
+        subscriptions.open(id, filter, sink)
+        -- The stream stays open: there is no body to return.
+        return "stream"
+      end,
+      stream_progress = function(token, message)
+        progress_count = progress_count + 1
+        ensure_stream()
+        conn:send_sse_event(
+          "message",
+          json.encode({
+            jsonrpc = "2.0",
+            method = "notifications/progress",
+            params = {
+              progressToken = token,
+              progress = progress_count,
+              message = message,
+            },
+          })
+        )
+      end,
     }
 
     local response_body, status = protocol.handle(msg, registry, ctx)
 
-    if response_body == "async" then
+    if response_body == "stream" or response_body == "async" then
       return
     end
 
     if not response_body then
-      conn:respond(202, cors, "")
+      if stream_started then
+        conn:close()
+      else
+        conn:respond(202, cors, "")
+      end
       return
     end
 
@@ -304,7 +374,13 @@ function M.stop()
   if server_handle then
     events.teardown()
     sessions.shutdown()
+    subscriptions.shutdown()
     sessions.reset()
+    -- Give the graceful subscription completion frames a moment to flush
+    -- before the sockets are torn down.
+    vim.defer_fn(function()
+      subscriptions.reset()
+    end, 100)
     pcall(function()
       require("agent-nvim.bridge").revoke_all()
     end)

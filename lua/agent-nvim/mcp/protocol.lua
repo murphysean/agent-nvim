@@ -325,16 +325,19 @@ function M.validate_modern_request(msg, headers)
   return nil
 end
 
---- Server capabilities for a given era. Modern clients get no
---- `resources.subscribe`: per-resource subscription was replaced by
---- `subscriptions/listen`, which this server does not implement yet.
+--- Server capabilities for a given era.
+---
+--- `resources.subscribe` means "this server can tell you when a resource you
+--- care about changes". Legacy clients do that with resources/subscribe; modern
+--- clients do it with `subscriptions/listen`, so the same flag is truthful for
+--- both eras even though the mechanism differs.
 --- @param era "modern"|"legacy"
 --- @return table
 function M.capabilities_for(era)
   if era == "modern" then
     return {
       tools = { listChanged = false },
-      resources = { listChanged = true },
+      resources = { subscribe = true, listChanged = true },
       prompts = { listChanged = false },
       completions = vim.empty_dict(),
     }
@@ -419,10 +422,14 @@ end
 --- Dispatch a decoded JSON-RPC message.
 ---
 --- `ctx` describes the peer:
----   era        "legacy" | "modern"
----   session_id legacy session id (nil for modern)
----   respond    function(body[, status]) used for async tool results
----   method     set here, used for result decoration
+---   era               "legacy" | "modern"
+---   session_id        legacy session id (nil for modern)
+---   respond           function(body[, status]) used for async tool results
+---   open_subscription function(id, filter) -> "stream"; opens a
+---                     `subscriptions/listen` stream (modern, streaming transport)
+---   stream_progress   function(token, message) emits a progress notification
+---                     on the current request's response stream (modern)
+---   method            set here, used for result decoration
 ---
 --- Returns the response body (string), "async" when the tool answers later,
 --- or nil for notifications. A second return value carries an HTTP status
@@ -481,6 +488,33 @@ function M.handle(msg, tool_registry, ctx)
   if modern then
     if method == "server/discover" then
       return M.success_response(id, M.discover_result(), ctx)
+    end
+    if method == "notifications/cancelled" then
+      -- In 2026-07-28 cancellation is the only way a client can end a stream
+      -- over a non-HTTP transport (stdio); on Streamable HTTP the client just
+      -- closes the SSE stream and this never arrives.
+      local request_id = params.requestId
+      if request_id ~= nil then
+        require("agent-nvim.mcp.subscriptions").cancel(request_id)
+      end
+      return nil
+    end
+    if method == "subscriptions/listen" then
+      local subscriptions = require("agent-nvim.mcp.subscriptions")
+      local filter, filter_err = subscriptions.parse_filter(params.notifications)
+      if not filter then
+        return M.error_response(id, M.INVALID_PARAMS, filter_err), 400
+      end
+      if id == nil then
+        return M.error_response(vim.NIL, M.INVALID_PARAMS, "Invalid params: subscriptions/listen is a request")
+      end
+      if ctx.open_subscription == nil then
+        -- No streaming transport (e.g. a one-shot caller): the method cannot
+        -- be served rather than silently answered with a result that would
+        -- tell the client its subscription is already over.
+        return M.error_response(id, M.METHOD_NOT_FOUND, "Method not found: subscriptions/listen requires a stream"), 404
+      end
+      return ctx.open_subscription(id, filter)
     end
     if MODERN_REMOVED_METHODS[method] then
       -- Notifications get no answer; requests get METHOD_NOT_FOUND.
@@ -550,18 +584,26 @@ function M.handle(msg, tool_registry, ctx)
       return M.error_response(id, M.INVALID_PARAMS, "Invalid params: missing tool name")
     end
 
-    -- Extract progressToken from _meta if provided by client.
-    -- Progress rides the request's own response stream, which only legacy
-    -- sessions provide today.
+    -- Extract progressToken from _meta if provided by client. In the modern
+    -- era progress rides this request's own response stream; legacy sessions
+    -- have the session-level SSE stream instead.
     local progress_token = meta.progressToken or nil
     local progress_fn = nil
-    if progress_token and ctx.session_id then
-      progress_fn = function(message)
-        sessions.send_notification(ctx.session_id, "notifications/progress", {
-          progressToken = progress_token,
-          progress = 0,
-          message = message,
-        })
+    if progress_token ~= nil then
+      if modern and ctx.stream_progress then
+        progress_fn = function(message)
+          ctx.stream_progress(progress_token, message)
+        end
+      elseif ctx.session_id then
+        local progress_count = 0
+        progress_fn = function(message)
+          progress_count = progress_count + 1
+          sessions.send_notification(ctx.session_id, "notifications/progress", {
+            progressToken = progress_token,
+            progress = progress_count,
+            message = message,
+          })
+        end
       end
     end
 

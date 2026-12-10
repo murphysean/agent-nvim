@@ -12,7 +12,7 @@ function M.check()
   local versions = protocol.supported_versions()
   vim.health.info("MCP protocol: " .. versions[1] .. " (supported: " .. table.concat(versions, ", ") .. ")")
   if protocol.protocol_2026_enabled() then
-    vim.health.ok("Stateless 2026-07-28 support enabled (server/discover, per-request _meta)")
+    vim.health.ok("Stateless 2026-07-28 support enabled (server/discover, per-request _meta, subscriptions/listen)")
   else
     vim.health.warn("Stateless 2026-07-28 support disabled (config.protocol_2026 = false)")
   end
@@ -41,6 +41,22 @@ function M.check()
     end
   else
     vim.health.warn("Could not load session module")
+  end
+
+  -- Modern (2026-07-28) subscription streams
+  local ok_subscriptions, subscriptions = pcall(require, "agent-nvim.mcp.subscriptions")
+  if ok_subscriptions then
+    local count = subscriptions.count()
+    if count > 0 then
+      vim.health.ok(count .. " active subscription stream(s)")
+      for _, s in ipairs(subscriptions.list()) do
+        local kinds = vim.tbl_keys(s.notifications)
+        table.sort(kinds)
+        vim.health.info("  Subscription " .. tostring(s.id) .. ": " .. table.concat(kinds, ", "))
+      end
+    else
+      vim.health.info("No subscription streams open")
+    end
   end
 
   -- Sampling / AI assist

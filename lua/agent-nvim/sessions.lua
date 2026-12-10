@@ -1,4 +1,5 @@
 local json = require("agent-nvim.json")
+local subscriptions = require("agent-nvim.mcp.subscriptions")
 
 local M = {}
 
@@ -95,7 +96,11 @@ local function is_subscribed(session, uri)
   return session.subscriptions[uri] == true
 end
 
---- Notify sessions subscribed to a URI that the resource has changed.
+--- Notify clients that a resource changed.
+---
+--- Fans out to both eras: legacy sessions that subscribed to the URI, and
+--- modern `subscriptions/listen` streams that listed it in
+--- `resourceSubscriptions`. Callers stay transport-agnostic.
 function M.notify_resource_updated(uri)
   local notification = json.encode({
     jsonrpc = "2.0",
@@ -117,9 +122,12 @@ function M.notify_resource_updated(uri)
   for _, id in ipairs(dead) do
     sessions[id] = nil
   end
+
+  subscriptions.notify_resource_updated(uri)
 end
 
---- Notify all sessions that the resource list has changed.
+--- Notify clients that the resource list has changed (legacy sessions and
+--- modern subscriptions that requested `resourcesListChanged`).
 function M.notify_list_changed()
   local notification = json.encode({
     jsonrpc = "2.0",
@@ -138,6 +146,19 @@ function M.notify_list_changed()
   for _, id in ipairs(dead) do
     sessions[id] = nil
   end
+
+  subscriptions.notify_resources_list_changed()
+end
+
+--- Notify clients that the tool list changed (modern subscriptions only;
+--- legacy clients have no list-changed subscription for tools).
+function M.notify_tools_list_changed()
+  subscriptions.notify_tools_list_changed()
+end
+
+--- Notify clients that the prompt list changed (modern subscriptions only).
+function M.notify_prompts_list_changed()
+  subscriptions.notify_prompts_list_changed()
 end
 
 --- Send a JSON-RPC notification to a specific session.

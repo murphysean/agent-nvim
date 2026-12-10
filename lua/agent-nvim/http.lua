@@ -116,6 +116,21 @@ function Connection:send_sse_event(event, data)
   end)
 end
 
+--- Send an SSE comment line.
+---
+--- Comments are ignored by SSE clients, but they keep a long-lived stream
+--- (and any proxy in between) from being torn down for idleness.
+function Connection:send_sse_comment(text)
+  if not self.alive or self.mode ~= "sse" then
+    return
+  end
+  self.socket:write(": " .. (text or "keep-alive") .. "\n\n", function(err)
+    if err then
+      self:close()
+    end
+  end)
+end
+
 function Connection:close()
   if not self.alive then
     return

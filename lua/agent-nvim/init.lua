@@ -13,9 +13,11 @@ M.config = {
   log_level = "info",
   -- MCP protocol eras. Legacy revisions (2025-11-25 and older) handshake with
   -- `initialize` and are served per HTTP session. The 2026-07-28 revision is
-  -- stateless: every request carries its own `_meta`, and `server/discover`
-  -- replaces the handshake. Both are served on the same endpoint; set this to
-  -- false to advertise and serve only the legacy revisions.
+  -- stateless: every request carries its own `_meta`, `server/discover`
+  -- replaces the handshake, and change notifications come from
+  -- `subscriptions/listen` streams instead of session subscriptions. Both eras
+  -- are served on the same endpoint; set this to false to advertise and serve
+  -- only the legacy revisions.
   protocol_2026 = true,
   -- ACP chat: spawn config for the agent. Set to nil to disable.
   -- No `--with-builtin` is passed: the agent gets ONLY the nvim tools exposed
