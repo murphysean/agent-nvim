@@ -72,6 +72,7 @@ require("agent-nvim").setup({
   auto_start = true,            -- Start server when Neovim launches
   allow_code_execution = true,  -- Enable lua_exec, nvim_exec, nvim_eval, run (set false to disable)
   review_edits = true,          -- Show diff review UI before applying edit_file/write_file
+  review_via_client = true,     -- 2026-07-28 clients that declare `elicitation` approve edits over MRTR instead
   log_level = "info",           -- Event broadcast level: "debug", "info", "warning", "error"
 })
 ```
@@ -429,9 +430,20 @@ within the 2025 revisions, echoing the client's version when supported and
 answering `2025-11-25` otherwise. Disable the modern era with
 `protocol_2026 = false` if you only want the handshake-based behaviour.
 
-Not yet implemented for modern clients: Multi Round-Trip Requests
-(`input_required`) for sampling/elicitation. Sampling, roots, and `ping` are
-deprecated there (SEP-2577); legacy clients keep them.
+Multi Round-Trip Requests (MRTR) are how a modern request asks the client for
+something only it can provide. A tool call that needs a user decision — the
+edit review — answers `resultType: "input_required"` with an `inputRequests`
+map plus an opaque `requestState`; the client prompts its own user and retries
+the same call with `inputResponses` and that state, and the call completes.
+Nothing is stored server-side between the two requests. `requestState` is
+HMAC-signed with a per-process key and bound to the originating method, target
+name and a digest of the request parameters; it expires after 15 minutes and
+can be used once. Requests the client did not declare are never sent: only a
+peer advertising `elicitation` is asked to approve an edit, so agents without
+it (and all legacy clients) keep the in-buffer keymaps. Sampling, roots, and
+`ping` are deprecated for 2026-07-28 clients (SEP-2577) — sampling reaches them
+only as an `inputRequests` entry of a request they made, never as an
+unsolicited server request.
 
 Change notifications for modern clients ride `subscriptions/listen`: the reply
 to that request *is* the stream. The server acknowledges the requested filter
@@ -455,8 +467,9 @@ answered with SSE rather than plain JSON.
 | Completions  | Supported | Autocomplete for resource URIs and prompt args |
 | Logging      | Supported (legacy) | Editor events broadcast to connected clients; removed from 2026-07-28 |
 | Progress     | Supported | Real-time status during edit review (awaiting, reviewing, editing) |
-| Roots        | Supported | Stores client-declared project roots |
-| Sampling     | Supported | AI completion, explain, fix, refactor, review |
+| Roots        | Supported (legacy) | Stores client-declared project roots; removed from 2026-07-28 |
+| Sampling     | Supported (legacy) | AI completion, explain, fix, refactor, review; for 2026-07-28 clients only as an MRTR `inputRequests` entry |
+| MRTR         | Supported (2026-07-28) | `input_required` + `requestState` on `tools/call`, `prompts/get`, `resources/read`; drives client-side edit review |
 
 ## Prompts
 

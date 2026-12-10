@@ -421,6 +421,97 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
   vim.cmd("redraw")
 end
 
+--- True when the review decision should be handed to the client instead of
+--- the in-buffer keymaps.
+---
+--- Modern (2026-07-28) clients can be asked directly: the tool call answers
+--- with `input_required` carrying an `elicitation/create`, the client prompts
+--- its own user, and the retried call arrives with the decision. That is the
+--- spec's replacement for server-initiated requests, and it is strictly better
+--- than holding an HTTP request open while a human reads a diff.
+---
+--- Only clients that *declare* the `elicitation` capability are asked — the
+--- spec forbids sending an input request the client cannot render — so legacy
+--- peers and agents without elicitation keep the local keymap flow unchanged.
+--- @param ctx table|nil request context
+--- @return boolean
+function M.review_via_client(ctx)
+  local mrtr = require("agent-nvim.mcp.mrtr")
+  local cfg = require("agent-nvim").config or {}
+  if cfg.review_via_client == false then
+    return false
+  end
+  if type(ctx) ~= "table" or ctx.era ~= "modern" then
+    return false
+  end
+  return mrtr.client_supports(ctx, "elicitation")
+end
+
+--- The `inputRequests` entry that asks a client to approve a pending edit.
+--- @param message string what is being asked, shown to the user
+--- @return table
+function M.approval_request(message)
+  return {
+    method = "elicitation/create",
+    params = {
+      mode = "form",
+      message = message,
+      requestedSchema = {
+        type = "object",
+        properties = {
+          decision = {
+            type = "string",
+            title = "Apply this edit?",
+            description = "accept writes the change to the buffer and saves the file; reject leaves it untouched",
+            enum = { "accept", "reject" },
+            enumNames = { "Accept", "Reject" },
+            default = "accept",
+          },
+          reason = {
+            type = "string",
+            title = "Reason (optional)",
+            description = "Passed back to the agent when you reject",
+          },
+        },
+        required = { "decision" },
+      },
+    },
+  }
+end
+
+--- Map an `ElicitResult` back to a local review decision.
+--- @param response table|nil
+--- @return "accept"|"reject"|nil decision, string|nil reason
+function M.decision_from_response(response)
+  if type(response) ~= "table" then
+    return nil
+  end
+  if response.action == "accept" then
+    local content = type(response.content) == "table" and response.content or {}
+    if content.decision == "reject" then
+      local reason = content.reason
+      if type(reason) ~= "string" or reason == "" then
+        reason = nil
+      end
+      return "reject", reason
+    end
+    return "accept"
+  end
+  -- `decline` and `cancel` both mean "do not apply this edit".
+  return "reject", "declined by client"
+end
+
+--- The decision carried by an MRTR retry, if any.
+--- @param responses table|nil `ctx.input_responses`
+--- @param key string|nil defaults to "review"
+--- @return "accept"|"reject"|nil decision, string|nil reason
+function M.decision_from_responses(responses, key)
+  if type(responses) ~= "table" then
+    return nil
+  end
+  return M.decision_from_response(responses[key or "review"])
+end
+
 function M.has_pending()
   return pending_review ~= nil
 end

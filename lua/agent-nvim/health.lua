@@ -17,6 +17,22 @@ function M.check()
     vim.health.warn("Stateless 2026-07-28 support disabled (config.protocol_2026 = false)")
   end
 
+  -- Multi Round-Trip Requests: how a modern request asks the client for input
+  local ok_mrtr, mrtr = pcall(require, "agent-nvim.mcp.mrtr")
+  if ok_mrtr then
+    vim.health.ok(
+      string.format(
+        "MRTR enabled (input_required on tools/call, prompts/get, resources/read; requestState signed, %d min TTL)",
+        math.floor(mrtr.STATE_TTL_MS / 60000)
+      )
+    )
+    if plugin.config.review_via_client == false then
+      vim.health.info("Edit review: in-buffer keymaps (config.review_via_client = false)")
+    else
+      vim.health.info("Edit review: client-side elicitation when the peer declares it, in-buffer keymaps otherwise")
+    end
+  end
+
   -- Server status
   local server = require("agent-nvim.server")
   if server.is_running() then

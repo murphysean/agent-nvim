@@ -19,6 +19,15 @@ M.config = {
   -- are served on the same endpoint; set this to false to advertise and serve
   -- only the legacy revisions.
   protocol_2026 = true,
+  -- Where the edit review decision is made, for 2026-07-28 clients.
+  -- true  = ask the client (MRTR `input_required` + `elicitation/create`) when
+  --         it declares the `elicitation` capability; it prompts its own user
+  --         and the retried tool call carries the answer.
+  -- false = always use the in-buffer keymaps ([a]ccept / [r]eject / ...).
+  -- Clients that do not declare elicitation, and all legacy clients, always
+  -- get the in-buffer keymaps — the server may not send an input request the
+  -- client cannot render.
+  review_via_client = true,
   -- ACP chat: spawn config for the agent. Set to nil to disable.
   -- No `--with-builtin` is passed: the agent gets ONLY the nvim tools exposed
   -- through the agent-nvim MCP bridge (no developer/editor/shell builtins).

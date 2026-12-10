@@ -1,5 +1,6 @@
 local json = require("agent-nvim.json")
 local sessions = require("agent-nvim.sessions")
+local mrtr = require("agent-nvim.mcp.mrtr")
 local plugin_version = require("agent-nvim.version")
 
 local M = {}
@@ -371,8 +372,15 @@ function M.discover_result()
   }
 end
 
+--- Capabilities of the most recent *legacy* `initialize`.
+---
+--- 2026-07-28 clients carry capabilities per request and are never recorded
+--- here: sampling, roots, and logging do not exist for them, so letting their
+--- capabilities leak into this table would enable features that cannot reach
+--- them.
 M.client_capabilities = {}
 
+--- True when the legacy session advertised `capability`.
 function M.client_supports(capability)
   return M.client_capabilities[capability] ~= nil
 end
@@ -430,6 +438,13 @@ end
 ---   stream_progress   function(token, message) emits a progress notification
 ---                     on the current request's response stream (modern)
 ---   method            set here, used for result decoration
+---   binding           set here; what an `input_required` retry is checked
+---                     against (method, target name, parameter digest)
+---   input_responses   set here; the client's answers on an MRTR retry
+---   input_required    set by a handler through `mrtr.request`; the request
+---                     then ends with `resultType: "input_required"`
+---   client_capabilities set here; this request's (modern) or this session's
+---                     (legacy) client capabilities
 ---
 --- Returns the response body (string), "async" when the tool answers later,
 --- or nil for notifications. A second return value carries an HTTP status
@@ -455,17 +470,54 @@ function M.handle(msg, tool_registry, ctx)
   ctx.method = method
   ctx.params = params
 
+  -- What an `input_required` retry is checked against: the method, the target
+  -- it was issued for, and a digest of the parameters that must not change
+  -- between the interrupted request and the retry.
+  ctx.binding = {
+    method = method,
+    name = mrtr.target_name(method, params),
+    digest = mrtr.digest_for(method, params),
+  }
+
   if modern then
-    -- Modern capabilities are per request; they replace whatever the last
-    -- legacy initialize recorded.
+    -- Capabilities ride every request and are deliberately NOT copied into
+    -- `M.client_capabilities`. That global is the legacy lifecycle's view of
+    -- the connected session: sampling, roots, and logging were removed for
+    -- 2026-07-28 clients (SEP-2577), so a modern peer must never be able to
+    -- turn on a server-initiated feature that cannot reach it.
     local caps = meta[M.META_CLIENT_CAPABILITIES]
     if type(caps) == "table" then
-      M.client_capabilities = caps
+      ctx.client_capabilities = caps
     end
     local client_info = meta[M.META_CLIENT_INFO]
     if type(client_info) == "table" then
       ctx.client_info = client_info
     end
+
+    -- MRTR retry: the client answers an `input_required` result by repeating
+    -- the original request with `inputResponses` and the state we issued.
+    -- Only requests that may be interrupted accept it; anywhere else the
+    -- fields are meaningless and ignored.
+    if mrtr.SUPPORTED_METHODS[method] then
+      if params.inputResponses ~= nil then
+        if type(params.inputResponses) ~= "table" then
+          return M.error_response(id, M.INVALID_PARAMS, "Invalid params: inputResponses must be an object")
+        end
+        ctx.input_responses = params.inputResponses
+      end
+      if params.requestState ~= nil then
+        local payload, state_err = mrtr.verify_state(params.requestState, ctx.binding)
+        if not payload then
+          -- Tampered, expired, replayed, or lifted onto another request.
+          return M.error_response(id, M.INVALID_PARAMS, state_err)
+        end
+        ctx.request_state = payload
+      end
+    end
+  else
+    -- Legacy peers have no MRTR; server-initiated requests are their only
+    -- input channel, gated by what the last `initialize` advertised.
+    ctx.client_capabilities = M.client_capabilities
   end
 
   -- Extract Goose session ID from _meta on all incoming requests.
@@ -632,7 +684,16 @@ function M.handle(msg, tool_registry, ctx)
       end
     end
 
-    local result = tool_registry.call_tool(tool_name, arguments, respond_with, progress_fn)
+    local result = tool_registry.call_tool(tool_name, arguments, respond_with, progress_fn, ctx)
+
+    -- A handler that needs something only the client can provide (a user
+    -- decision, a model call) answers with `input_required` instead of
+    -- finishing: the call ends here and the client retries with the answers.
+    if ctx.input_required then
+      responded = true
+      return M.input_required_response(id, ctx.input_required.requests, ctx.input_required.state, ctx)
+    end
+
     if result == "async" then
       return "async"
     end
@@ -740,6 +801,35 @@ function M.handle_jsonrpc(request_body, tool_registry, session_id, respond_fn)
       respond = respond_fn,
     })
   )
+end
+
+--- Build an `input_required` result (Multi Round-Trip Requests).
+---
+--- The request that needed more information ends here; the client retries the
+--- same call with `inputResponses` plus the `requestState` echoed verbatim.
+--- Interim results are never cacheable, so the caching hints that
+--- `success_response` adds for cacheable methods are deliberately absent.
+--- @param id any
+--- @param input_requests table|nil map of key -> { method = string, params = table }
+--- @param request_state string|nil opaque, signed binding of the request
+--- @param ctx table|nil
+--- @return string
+function M.input_required_response(id, input_requests, request_state, ctx)
+  local result = { resultType = "input_required" }
+  if input_requests ~= nil and next(input_requests) ~= nil then
+    result.inputRequests = input_requests
+  end
+  if request_state ~= nil then
+    result.requestState = request_state
+  end
+  if ctx and ctx.era == "modern" then
+    result._meta = { [M.META_SERVER_INFO] = M.SERVER_INFO }
+  end
+  return json.encode({
+    jsonrpc = "2.0",
+    id = id,
+    result = result,
+  })
 end
 
 --- Build a successful JSON-RPC response.

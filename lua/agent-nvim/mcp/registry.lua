@@ -74,7 +74,17 @@ function M.list_tools()
   return result
 end
 
-function M.call_tool(name, arguments, callback, progress_fn)
+--- Invoke a tool.
+---
+--- `ctx` is the request context from `protocol.handle`. Handlers may use it to
+--- answer with `input_required` (`mrtr.request`) instead of finishing; that is
+--- only meaningful for async handlers, which can return without resolving.
+--- @param name string
+--- @param arguments table|nil
+--- @param callback function|nil
+--- @param progress_fn function|nil
+--- @param ctx table|nil
+function M.call_tool(name, arguments, callback, progress_fn, ctx)
   local tool = tools[name]
   if not tool then
     local err_result = { false, "Unknown tool: " .. name }
@@ -104,14 +114,14 @@ function M.call_tool(name, arguments, callback, progress_fn)
       else
         callback(true, { { type = "text", text = tostring(result) } }, is_error or false)
       end
-    end, progress_fn)
+    end, progress_fn, ctx)
     if not ok then
       callback(true, { { type = "text", text = string.format("Error in %s: %s", name, tostring(call_err)) } }, true)
     end
     return "async"
   end
 
-  local ok, result = pcall(tool.handler, arguments)
+  local ok, result = pcall(tool.handler, arguments, ctx)
   if not ok then
     local err_result =
       { true, { { type = "text", text = string.format("Error in %s: %s", name, tostring(result)) } }, true }
@@ -120,6 +130,12 @@ function M.call_tool(name, arguments, callback, progress_fn)
       return
     end
     return unpack(err_result)
+  end
+
+  -- The handler asked the client for input instead of producing a result; the
+  -- protocol answers with `input_required` and nothing else is sent.
+  if ctx and ctx.input_required then
+    return "async"
   end
 
   if type(result) == "string" then

@@ -121,7 +121,7 @@ registry.register("edit_file", {
     },
     required = { "path", "old_string", "new_string" },
   },
-}, function(args, resolve, progress_fn)
+}, function(args, resolve, progress_fn, ctx)
   local config = require("agent-nvim").config
   local filepath, err = resolve_path(args.path)
   if not filepath then
@@ -224,6 +224,35 @@ registry.register("edit_file", {
 
   local review = require("agent-nvim.review")
 
+  -- A 2026-07-28 client can answer the review itself (MRTR): the call ends
+  -- with an `elicitation/create` and the retry arrives carrying the decision.
+  local client_decision, client_reason = review.decision_from_responses(ctx and ctx.input_responses, "review")
+  if client_decision then
+    if client_decision == "accept" then
+      resolve(apply_edit())
+    else
+      local msg = "Edit rejected by user."
+      if client_reason then
+        msg = msg .. " Reason: " .. client_reason
+      end
+      resolve(msg, true)
+    end
+    return
+  end
+
+  if review.review_via_client(ctx) then
+    require("agent-nvim.util").ensure_code_window(bufnr)
+    vim.api.nvim_set_current_buf(bufnr)
+    vim.api.nvim_win_set_cursor(0, { start_line, 0 })
+    vim.notify("MCP: edit awaiting client approval — " .. rel_path, vim.log.levels.INFO)
+    require("agent-nvim.mcp.mrtr").request(ctx, {
+      review = review.approval_request(
+        string.format("agent-nvim wants to edit %s at line %d. Apply the change?", rel_path, start_line)
+      ),
+    })
+    return
+  end
+
   require("agent-nvim.util").ensure_code_window(bufnr)
   vim.api.nvim_set_current_buf(bufnr)
   vim.api.nvim_win_set_cursor(0, { start_line, 0 })
@@ -298,7 +327,7 @@ registry.register("write_file", {
     },
     required = { "path", "content" },
   },
-}, function(args, resolve, progress_fn)
+}, function(args, resolve, progress_fn, ctx)
   local config = require("agent-nvim").config
   local filepath, err = resolve_path(args.path)
   if not filepath then
@@ -340,6 +369,36 @@ registry.register("write_file", {
 
   local old_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local review = require("agent-nvim.review")
+
+  -- Same client-side review path as edit_file: answer with `input_required`
+  -- when the client can prompt its own user, otherwise fall through to the
+  -- in-buffer keymaps.
+  local client_decision, client_reason = review.decision_from_responses(ctx and ctx.input_responses, "review")
+  if client_decision then
+    if client_decision == "accept" then
+      resolve(apply_write())
+    else
+      local msg = "Write rejected by user."
+      if client_reason then
+        msg = msg .. " Reason: " .. client_reason
+      end
+      resolve(msg, true)
+    end
+    return
+  end
+
+  if review.review_via_client(ctx) then
+    require("agent-nvim.util").ensure_code_window(bufnr)
+    vim.api.nvim_set_current_buf(bufnr)
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.notify("MCP: write awaiting client approval — " .. rel_path, vim.log.levels.INFO)
+    require("agent-nvim.mcp.mrtr").request(ctx, {
+      review = review.approval_request(
+        string.format("agent-nvim wants to overwrite %s (%d lines). Apply the change?", rel_path, #new_lines)
+      ),
+    })
+    return
+  end
 
   require("agent-nvim.util").ensure_code_window(bufnr)
   vim.api.nvim_set_current_buf(bufnr)
