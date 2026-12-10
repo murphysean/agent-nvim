@@ -16,3 +16,16 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           version: latest
           args: --check .
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+      - name: Check Neovim
+        run: nvim --version | head -1
+      - name: MCP conformance suites
+        run: tests/conformance/run.sh

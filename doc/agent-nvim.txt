@@ -14,7 +14,8 @@ CONTENTS                                                    *agent-nvim-contents
     5. AI Assist .............................. |agent-nvim-assist|
     6. Tools .................................. |agent-nvim-tools|
     7. Resources .............................. |agent-nvim-resources|
-    8. Health Check ........................... |agent-nvim-health|
+    8. MCP Protocol ........................... |agent-nvim-protocol|
+    9. Health Check ........................... |agent-nvim-health|
 
 ==============================================================================
 1. INTRODUCTION                                         *agent-nvim-introduction*
@@ -38,6 +39,9 @@ an agent process and gives it access back to Neovim's MCP tools.
       auto_start = true,            -- Start server on launch
       allow_code_execution = true,  -- Enable lua_exec, run, etc.
       review_edits = true,          -- Diff review before applying edits
+      review_via_client = true,     -- 2026-07-28 clients that declare
+                                    -- `elicitation` approve edits over MRTR
+      protocol_2026 = true,         -- Serve the stateless 2026-07-28 era too
       log_level = "info",           -- "debug", "info", "warning", "error"
       acp = {
         command = "goose",
@@ -271,7 +275,9 @@ When a connected MCP client supports sampling, these keybindings activate:
     <leader>ar  Refactor (prompts for instructions)
     <leader>av  Code review
 
-These disappear when no capable client is connected.
+These disappear when no capable client is connected. Sampling was removed
+from the 2026-07-28 era, so a modern client never activates them — point
+`acp.command` at an agent to get the same features there.
 
 ==============================================================================
 6. TOOLS                                                       *agent-nvim-tools*
@@ -308,12 +314,59 @@ Live editor state via MCP `resources/read`:
 Resources support subscriptions — clients get notified when state changes.
 
 ==============================================================================
-8. HEALTH CHECK                                              *agent-nvim-health*
+8. MCP PROTOCOL                                              *agent-nvim-protocol*
+
+The server speaks two protocol eras at once and picks one per request, so
+old and new clients can be connected at the same time.
+
+2026-07-28 (stateless):~
+A request whose `params._meta` carries
+`io.modelcontextprotocol/protocolVersion` is served statelessly: no
+`initialize`, no session, no `Mcp-Session-Id`, and `server/discover` is the
+way to learn what the server supports. Every result carries `resultType`, and
+cacheable results carry `ttlMs` and `cacheScope`. `MCP-Protocol-Version`,
+`Mcp-Method` and `Mcp-Name` headers are validated against the body, and the
+client's capabilities arrive per request in
+`_meta["io.modelcontextprotocol/clientCapabilities"]`. Change notifications
+are a `subscriptions/listen` request whose response is the stream. Disable
+this era with the `protocol_2026` option if you only want the handshake-based
+behaviour.
+
+Legacy (2025-03-26 to 2025-11-25):~
+An `initialize` request starts the session; the server answers with the
+client's revision when it supports it and `2025-11-25` otherwise, mints
+`Mcp-Session-Id`, and keeps the per-session SSE stream. Behaviour here is
+unchanged, including roots, sampling, logging, `ping` and
+`resources/subscribe`.
+
+MULTI ROUND-TRIP REQUESTS:~
+A modern request that needs something only the client can provide is answered
+with `resultType: "input_required"` plus an `inputRequests` map and an opaque
+`requestState`; the client asks its user and retries the same call with
+`inputResponses` and that state. Nothing is stored server-side in between.
+
+`requestState` is signed with a per-process key and bound to the method, the
+request target and a digest of the request parameters; it expires after 15
+minutes and can be used once. A request the client did not declare is never
+sent: only a peer advertising the `elicitation` capability is asked to approve
+an edit (`review_via_client` in |agent-nvim-setup|), so every other client
+keeps the in-buffer review keymaps.
+
+Removed from the modern era (SEP-2577 deprecates roots, sampling and
+logging): `initialize`, `ping`, `resources/subscribe`,
+`resources/unsubscribe`, `logging/setLevel`, the GET stream, and
+`notifications/initialized`. AI assist features therefore use sampling only
+with legacy clients; modern clients get the ACP backend instead.
+
+==============================================================================
+9. HEALTH CHECK                                              *agent-nvim-health*
 
 Run `:checkhealth agent-nvim` to see:
 
 - Server status (running/stopped, URL, port)
 - Active MCP sessions
+- Which protocol eras are served, and the MRTR requestState lifetime
+- Whether edit review goes to the client or to the in-buffer keymaps
 - ACP agent availability (is `goose` in PATH?)
 - Chat session state
 

@@ -89,8 +89,10 @@ function M.check()
     local cmd = cfg.acp.command
     if vim.fn.executable(cmd) == 1 then
       vim.health.ok("ACP agent found: " .. cmd)
-      local version = vim.fn.system({ cmd, "--version" }):gsub("\n", "")
-      if vim.v.shell_error == 0 then
+      -- First line only: some agents print a licence banner after the version.
+      local out = vim.fn.system({ cmd, "--version" })
+      local version = vim.split(out or "", "\n", { plain = true })[1] or ""
+      if vim.v.shell_error == 0 and version ~= "" then
         vim.health.info("  " .. version)
       end
     else

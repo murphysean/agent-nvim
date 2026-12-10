@@ -585,6 +585,22 @@ prompts/templates/
 
 Available placeholders include: `{filepath}`, `{filetype}`, `{cursor_line}`, `{cursor_col}`, `{lines_before}`, `{lines_after}`, `{current_line}`, `{selection}`, `{diagnostics}`, `{document_symbols}`, `{imports}`, `{enclosing_function}`, `{scope_chain}`, `{node_type}`, `{workspace_root}`, `{open_buffers}`, `{git_diff}`, `{mode}`, `{instructions}`.
 
+## Testing
+
+`tests/conformance/run.sh` is the regression gate for the protocol work: it
+boots throwaway headless Neovim instances from the working tree and drives
+them over HTTP, covering both protocol eras, `subscriptions/listen` and
+request-stream progress, server shutdown, MRTR, and the shipped edit-review
+flow end to end. It needs only `nvim` and `python3`.
+
+```sh
+tests/conformance/run.sh              # every suite
+tests/conformance/run.sh --keep mrtr  # one suite, keep the logs
+```
+
+See `tests/conformance/README.md` for the suite list and how to add checks.
+CI runs it on every push and pull request alongside `stylua --check`.
+
 ## Architecture
 
 ```
