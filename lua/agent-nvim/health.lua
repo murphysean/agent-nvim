@@ -75,12 +75,20 @@ function M.check()
     end
   end
 
-  -- Sampling / AI assist
+  -- AI assist: which backend the keymaps would use right now
   local lifecycle = require("agent-nvim.sampling_lifecycle")
-  if lifecycle.is_active() then
-    vim.health.ok("AI assist features active (sampling available)")
+  local ok_backend, assist_backend = pcall(require, "agent-nvim.assist_backend")
+  local backend = ok_backend and assist_backend.resolve() or nil
+  if backend == nil then
+    vim.health.info("AI assist unavailable (no sampling-capable client and no acp.command)")
   else
-    vim.health.info("AI assist features inactive (no sampling-capable client)")
+    local label = backend == "sampling" and "MCP client sampling"
+      or string.format("ACP one-shot (%s)", tostring((plugin.config or {}).acp.command))
+    if lifecycle.is_active() then
+      vim.health.ok("AI assist active: " .. label)
+    else
+      vim.health.warn("AI assist backend available (" .. label .. ") but the keymaps are not registered")
+    end
   end
 
   -- ACP agent
