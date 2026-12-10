@@ -351,7 +351,25 @@ registry.register("write_file", {
     vim.fn.bufload(bufnr)
   end
 
-  local new_lines = vim.split(args.content, "\n", { plain = true })
+  -- Map the content string onto buffer lines without changing the bytes:
+  -- `vim.split` keeps the empty field a trailing newline produces, and a line
+  -- holding "" is written back as another newline, so a file that already ends
+  -- with one would grow a blank line. Strip that single newline; a lone "\n"
+  -- and "" are handled separately so they keep their own meaning.
+  local content = args.content
+  local new_lines
+  if content == "" then
+    -- A buffer always holds at least one line; an empty array is what writes
+    -- zero bytes, so `content = ""` leaves a genuinely empty file.
+    new_lines = {}
+  elseif content == "\n" then
+    new_lines = { "" }
+  else
+    if content:sub(-1) == "\n" then
+      content = content:sub(1, -2)
+    end
+    new_lines = vim.split(content, "\n", { plain = true })
+  end
   local rel_path = filepath:sub(#get_workspace() + 2)
 
   local function apply_write()
