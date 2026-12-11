@@ -1,31 +1,6 @@
 local registry = require("agent-nvim.mcp.registry")
-
-local function get_workspace()
-  return vim.fn.getcwd()
-end
-
-local function resolve_path(input_path)
-  local workspace = get_workspace()
-
-  local resolved
-  if input_path:sub(1, 1) == "/" then
-    resolved = input_path
-  else
-    resolved = workspace .. "/" .. input_path
-  end
-
-  resolved = vim.fn.resolve(vim.fn.fnamemodify(resolved, ":p"))
-
-  if resolved:sub(-1) == "/" and #resolved > 1 then
-    resolved = resolved:sub(1, -2)
-  end
-
-  if resolved:sub(1, #workspace) ~= workspace then
-    return nil, string.format("Path '%s' is outside the workspace (%s)", input_path, workspace)
-  end
-
-  return resolved
-end
+local buffer_io = require("agent-nvim.buffer_io")
+local util = require("agent-nvim.util")
 
 registry.register("read_file", {
   annotations = {
@@ -33,7 +8,7 @@ registry.register("read_file", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Read a file and return its content with line numbers. "
+  description = "Read a file from its open Neovim buffer (including unsaved edits) or load it into a buffer from disk. "
     .. "Paths are relative to the workspace root. "
     .. "Use start_line/end_line to read a specific range of a large file.",
   inputSchema = {
@@ -55,27 +30,18 @@ registry.register("read_file", {
     required = { "path" },
   },
 }, function(args)
-  local filepath, err = resolve_path(args.path)
+  local filepath, err = buffer_io.resolve_path(args.path)
   if not filepath then
     error(err)
   end
 
-  if vim.fn.filereadable(filepath) ~= 1 then
-    error("File not found: " .. args.path)
-  end
-
-  local bufnr = vim.fn.bufnr(filepath)
-  if bufnr == -1 then
-    vim.cmd("badd " .. vim.fn.fnameescape(filepath))
-    bufnr = vim.fn.bufnr(filepath)
-  end
-
-  if not vim.api.nvim_buf_is_loaded(bufnr) then
-    vim.fn.bufload(bufnr)
+  local bufnr, buf_err = buffer_io.ensure_buffer(filepath, { display_path = args.path })
+  if not bufnr then
+    error(buf_err)
   end
 
   local total_lines = vim.api.nvim_buf_line_count(bufnr)
-  local start_idx = (args.start_line or 1) - 1
+  local start_idx = math.max(0, (args.start_line or 1) - 1)
   local end_idx = args.end_line or total_lines
   local lines = vim.api.nvim_buf_get_lines(bufnr, start_idx, end_idx, false)
 
@@ -85,8 +51,9 @@ registry.register("read_file", {
     table.insert(numbered, string.format("%4d\t%s", line_num, line))
   end
 
-  local rel_path = filepath:sub(#get_workspace() + 2)
-  local header = string.format("File: %s (%d lines total)", rel_path, total_lines)
+  local rel = buffer_io.rel_path(filepath)
+  local mod = vim.bo[bufnr].modified and ", modified" or ""
+  local header = string.format("File: %s (%d lines total%s)", rel, total_lines, mod)
   return header .. "\n" .. table.concat(numbered, "\n")
 end)
 
@@ -99,10 +66,9 @@ registry.register("edit_file", {
     openWorldHint = false,
   },
   async = true,
-  description = "Edit a file by finding an exact string match and replacing it. "
-    .. "The file is saved to disk automatically after the edit. "
-    .. "The 'old_string' must appear exactly once in the file. "
-    .. "Always read_file first to see current content.",
+  description = "Edit a file via its Neovim buffer by finding an exact string match and replacing it. "
+    .. "Saves to disk automatically when backed by a file (or updates in-memory for unsaved buffers unless save=true). "
+    .. "The 'old_string' must appear exactly once. Always read_file first to see current buffer content.",
   inputSchema = {
     type = "object",
     properties = {
@@ -112,108 +78,56 @@ registry.register("edit_file", {
       },
       old_string = {
         type = "string",
-        description = "The exact text to find. Must match exactly once in the file.",
+        description = "The exact text to find. Must match exactly once in the buffer.",
       },
       new_string = {
         type = "string",
         description = "The replacement text. Use empty string to delete the matched text.",
+      },
+      save = {
+        type = "boolean",
+        description = "Save buffer to disk after edit. Default: true if file exists on disk, false for unsaved buffers.",
       },
     },
     required = { "path", "old_string", "new_string" },
   },
 }, function(args, resolve, progress_fn, ctx)
   local config = require("agent-nvim").config
-  local filepath, err = resolve_path(args.path)
+  local filepath, err = buffer_io.resolve_path(args.path)
   if not filepath then
     error(err)
   end
 
-  if vim.fn.filereadable(filepath) ~= 1 then
-    error("File not found: " .. args.path)
+  local bufnr, buf_err, meta = buffer_io.ensure_buffer(filepath, { display_path = args.path })
+  if not bufnr then
+    error(buf_err)
   end
 
-  local bufnr = vim.fn.bufnr(filepath)
-  if bufnr == -1 then
-    vim.cmd("badd " .. vim.fn.fnameescape(filepath))
-    bufnr = vim.fn.bufnr(filepath)
+  local plan, plan_err = buffer_io.plan_replace(bufnr, args.old_string, args.new_string)
+  if not plan then
+    error(plan_err)
   end
 
-  if not vim.api.nvim_buf_is_loaded(bufnr) then
-    vim.fn.bufload(bufnr)
+  local rel_path = buffer_io.rel_path(filepath)
+  local should_save = args.save
+  if should_save == nil then
+    should_save = meta.on_disk
   end
-
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local content = table.concat(lines, "\n")
-
-  local before = args.old_string
-  local after = args.new_string
-
-  local start_pos, end_pos = content:find(before, 1, true)
-  if not start_pos then
-    local preview_lines = {}
-    for i, line in ipairs(lines) do
-      if i <= 20 then
-        table.insert(preview_lines, string.format("%4d | %s", i, line))
-      end
-    end
-    local preview = table.concat(preview_lines, "\n")
-    error(
-      "No match found for 'old_string'. "
-        .. "The file may have changed since you last read it, or there may be a whitespace mismatch.\n\n"
-        .. "Current content (first 20 lines):\n"
-        .. preview
-    )
-  end
-
-  local second_start = content:find(before, end_pos + 1, true)
-  if second_start then
-    local function line_of(pos)
-      local count = 1
-      for i = 1, pos - 1 do
-        if content:sub(i, i) == "\n" then
-          count = count + 1
-        end
-      end
-      return count
-    end
-    error(
-      string.format(
-        "Multiple matches found (at line %d and line %d). "
-          .. "Include more surrounding context in 'old_string' to uniquely identify the text.",
-        line_of(start_pos),
-        line_of(second_start)
-      )
-    )
-  end
-
-  local function line_of(pos)
-    local count = 1
-    for i = 1, pos - 1 do
-      if content:sub(i, i) == "\n" then
-        count = count + 1
-      end
-    end
-    return count
-  end
-
-  local start_line = line_of(start_pos)
-  local old_lines = vim.split(before, "\n", { plain = true })
-  local new_lines_split = vim.split(after, "\n", { plain = true })
-  local rel_path = filepath:sub(#get_workspace() + 2)
 
   local function apply_edit()
-    local new_content = content:sub(1, start_pos - 1) .. after .. content:sub(end_pos + 1)
-    local new_lines = vim.split(new_content, "\n", { plain = true })
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, new_lines)
-    vim.api.nvim_buf_call(bufnr, function()
-      vim.cmd("silent write")
-    end)
-    local line_diff = #new_lines - #lines
-    local result_msg = string.format("Edited %s at line %d", rel_path, start_line)
-    if line_diff ~= 0 then
-      result_msg = result_msg .. string.format(" (%+d lines)", line_diff)
+    local total_after = buffer_io.apply_plan(bufnr, plan)
+    if should_save then
+      buffer_io.save_buffer(bufnr, filepath)
     end
-    result_msg = result_msg .. string.format(". File saved (%d lines total).", #new_lines)
+    local result_msg = string.format("Edited %s at line %d", rel_path, plan.start_line)
+    if plan.line_delta ~= 0 then
+      result_msg = result_msg .. string.format(" (%+d lines)", plan.line_delta)
+    end
+    if should_save then
+      result_msg = result_msg .. string.format(". File saved (%d lines total).", total_after)
+    else
+      result_msg = result_msg .. string.format(". Buffer updated (%d lines total, unsaved).", total_after)
+    end
     return result_msg
   end
 
@@ -224,8 +138,6 @@ registry.register("edit_file", {
 
   local review = require("agent-nvim.review")
 
-  -- A 2026-07-28 client can answer the review itself (MRTR): the call ends
-  -- with an `elicitation/create` and the retry arrives carrying the decision.
   local client_decision, client_reason = review.decision_from_responses(ctx and ctx.input_responses, "review")
   if client_decision then
     if client_decision == "accept" then
@@ -241,27 +153,25 @@ registry.register("edit_file", {
   end
 
   if review.review_via_client(ctx) then
-    require("agent-nvim.util").ensure_code_window(bufnr)
-    vim.api.nvim_set_current_buf(bufnr)
-    vim.api.nvim_win_set_cursor(0, { start_line, 0 })
+    -- Client renders the approval prompt; show the target line in the code
+    -- window without yanking focus away from a terminal composer.
+    util.show_buffer_in_code_window(bufnr, plan.start_line, 0, { focus = false })
     vim.notify("MCP: edit awaiting client approval — " .. rel_path, vim.log.levels.INFO)
     require("agent-nvim.mcp.mrtr").request(ctx, {
       review = review.approval_request(
-        string.format("agent-nvim wants to edit %s at line %d. Apply the change?", rel_path, start_line)
+        string.format("agent-nvim wants to edit %s at line %d. Apply the change?", rel_path, plan.start_line)
       ),
     })
     return
   end
 
-  require("agent-nvim.util").ensure_code_window(bufnr)
-  vim.api.nvim_set_current_buf(bufnr)
-  vim.api.nvim_win_set_cursor(0, { start_line, 0 })
+  -- Local in-buffer diff review requires focus on the buffer for [a]/[r] keymaps.
+  util.show_buffer_in_code_window(bufnr, plan.start_line, 0, { focus = true })
   vim.cmd("normal! zz")
 
-  review.show_diff(bufnr, start_line, old_lines, new_lines_split, function(decision, reason)
+  review.show_diff(bufnr, plan.start_line, plan.old_slice, plan.new_slice, function(decision, reason)
     if decision == "accept" then
-      local msg = apply_edit()
-      resolve(msg)
+      resolve(apply_edit())
     elseif decision == "reject" then
       local msg = "Edit rejected by user."
       if reason then
@@ -270,26 +180,25 @@ registry.register("edit_file", {
       resolve(msg, true)
     elseif decision == "edit" then
       apply_edit()
-      vim.api.nvim_win_set_cursor(0, { start_line, 0 })
+      vim.api.nvim_win_set_cursor(0, { plan.start_line, 0 })
       vim.notify("MCP: Edit applied — make your changes, :w to finalize", vim.log.levels.INFO)
-      local end_line = start_line + #new_lines_split - 1
-      local autocmd_id
-      autocmd_id = vim.api.nvim_create_autocmd("BufWritePost", {
+      local end_line = plan.start_line + #plan.new_slice - 1
+      vim.api.nvim_create_autocmd("BufWritePost", {
         buffer = bufnr,
         once = true,
         callback = function()
-          local final_lines = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
+          local final_lines = vim.api.nvim_buf_get_lines(bufnr, plan.start_line - 1, end_line, false)
           local final_content = table.concat(final_lines, "\n")
-          local proposed_content = table.concat(new_lines_split, "\n")
+          local proposed_content = table.concat(plan.new_slice, "\n")
           if final_content == proposed_content then
-            resolve(string.format("Edited %s at line %d. User accepted as proposed.", rel_path, start_line))
+            resolve(string.format("Edited %s at line %d. User accepted as proposed.", rel_path, plan.start_line))
           else
             resolve(
               string.format(
                 "Edited %s at line %d. User modified the edit. Final content at lines %d-%d:\n%s",
                 rel_path,
-                start_line,
-                start_line,
+                plan.start_line,
+                plan.start_line,
                 end_line,
                 final_content
               )
@@ -310,7 +219,7 @@ registry.register("write_file", {
     openWorldHint = false,
   },
   async = true,
-  description = "Create or overwrite a file with the given content. "
+  description = "Create or overwrite a file (and its Neovim buffer) with the given content. "
     .. "The file is saved to disk immediately. "
     .. "Use this for new files or complete rewrites. For partial edits, use edit_file instead.",
   inputSchema = {
@@ -329,54 +238,25 @@ registry.register("write_file", {
   },
 }, function(args, resolve, progress_fn, ctx)
   local config = require("agent-nvim").config
-  local filepath, err = resolve_path(args.path)
+  local filepath, err = buffer_io.resolve_path(args.path)
   if not filepath then
     error(err)
   end
 
-  local dir = vim.fn.fnamemodify(filepath, ":h")
-  if vim.fn.isdirectory(dir) ~= 1 then
-    vim.fn.mkdir(dir, "p")
+  local existing_buf = buffer_io.find_open_buffer(filepath)
+  local is_new = (vim.fn.filereadable(filepath) ~= 1) and (existing_buf == nil)
+
+  local bufnr, buf_err = buffer_io.ensure_buffer(filepath, { create = true, display_path = args.path })
+  if not bufnr then
+    error(buf_err)
   end
 
-  local is_new = vim.fn.filereadable(filepath) ~= 1
-
-  local bufnr = vim.fn.bufnr(filepath)
-  if bufnr == -1 then
-    vim.cmd("badd " .. vim.fn.fnameescape(filepath))
-    bufnr = vim.fn.bufnr(filepath)
-  end
-
-  if not vim.api.nvim_buf_is_loaded(bufnr) then
-    vim.fn.bufload(bufnr)
-  end
-
-  -- Map the content string onto buffer lines without changing the bytes:
-  -- `vim.split` keeps the empty field a trailing newline produces, and a line
-  -- holding "" is written back as another newline, so a file that already ends
-  -- with one would grow a blank line. Strip that single newline; a lone "\n"
-  -- and "" are handled separately so they keep their own meaning.
-  local content = args.content
-  local new_lines
-  if content == "" then
-    -- A buffer always holds at least one line; an empty array is what writes
-    -- zero bytes, so `content = ""` leaves a genuinely empty file.
-    new_lines = {}
-  elseif content == "\n" then
-    new_lines = { "" }
-  else
-    if content:sub(-1) == "\n" then
-      content = content:sub(1, -2)
-    end
-    new_lines = vim.split(content, "\n", { plain = true })
-  end
-  local rel_path = filepath:sub(#get_workspace() + 2)
+  local new_lines = buffer_io.string_to_lines(args.content)
+  local rel_path = buffer_io.rel_path(filepath)
 
   local function apply_write()
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, new_lines)
-    vim.api.nvim_buf_call(bufnr, function()
-      vim.cmd("silent write")
-    end)
+    buffer_io.save_buffer(bufnr, filepath)
     return string.format("Written %s (%d lines)", rel_path, #new_lines)
   end
 
@@ -388,9 +268,6 @@ registry.register("write_file", {
   local old_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local review = require("agent-nvim.review")
 
-  -- Same client-side review path as edit_file: answer with `input_required`
-  -- when the client can prompt its own user, otherwise fall through to the
-  -- in-buffer keymaps.
   local client_decision, client_reason = review.decision_from_responses(ctx and ctx.input_responses, "review")
   if client_decision then
     if client_decision == "accept" then
@@ -406,9 +283,7 @@ registry.register("write_file", {
   end
 
   if review.review_via_client(ctx) then
-    require("agent-nvim.util").ensure_code_window(bufnr)
-    vim.api.nvim_set_current_buf(bufnr)
-    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    util.show_buffer_in_code_window(bufnr, 1, 0, { focus = false })
     vim.notify("MCP: write awaiting client approval — " .. rel_path, vim.log.levels.INFO)
     require("agent-nvim.mcp.mrtr").request(ctx, {
       review = review.approval_request(
@@ -418,14 +293,11 @@ registry.register("write_file", {
     return
   end
 
-  require("agent-nvim.util").ensure_code_window(bufnr)
-  vim.api.nvim_set_current_buf(bufnr)
-  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  util.show_buffer_in_code_window(bufnr, 1, 0, { focus = true })
 
   review.show_diff(bufnr, 1, old_lines, new_lines, function(decision, reason)
     if decision == "accept" then
-      local msg = apply_write()
-      resolve(msg)
+      resolve(apply_write())
     elseif decision == "reject" then
       local msg = "Write rejected by user."
       if reason then
@@ -487,7 +359,7 @@ registry.register("run", {
     error("Code execution is disabled (allow_code_execution = false)")
   end
 
-  local cwd = get_workspace()
+  local cwd = buffer_io.get_workspace()
   local timeout = args.timeout or 30000
 
   local result = vim.system({ "sh", "-c", args.command }, { text = true, cwd = cwd, timeout = timeout }):wait()
@@ -543,13 +415,13 @@ registry.register("list_files", {
 }, function(args)
   local dir_path
   if args.path then
-    local resolved, err = resolve_path(args.path)
+    local resolved, err = buffer_io.resolve_path(args.path)
     if not resolved then
       error(err)
     end
     dir_path = resolved
   else
-    dir_path = get_workspace()
+    dir_path = buffer_io.get_workspace()
   end
 
   if vim.fn.isdirectory(dir_path) ~= 1 then
@@ -559,7 +431,7 @@ registry.register("list_files", {
   local glob = args.glob
   local recursive = args.recursive == true
   local max_depth = args.max_depth or 5
-  local workspace = get_workspace()
+  local workspace = buffer_io.get_workspace()
 
   local results = {}
 
@@ -589,7 +461,7 @@ registry.register("list_files", {
 
         if matches or (ftype == "directory" and recursive) then
           local entry = {
-            name = full_path:sub(#workspace + 2),
+            name = buffer_io.rel_path(full_path),
             type = ftype or "file",
           }
 
@@ -634,7 +506,7 @@ registry.register("search_files", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Search for text across files in the workspace. "
+  description = "Search for text across files in the workspace, prioritizing live unsaved changes in open Neovim buffers over disk. "
     .. "Returns matching file paths, line numbers, and line content.",
   inputSchema = {
     type = "object",
@@ -651,78 +523,29 @@ registry.register("search_files", {
         type = "string",
         description = "Subdirectory to search within (relative to workspace). Default: entire workspace.",
       },
+      ignore_case = {
+        type = "boolean",
+        description = "Case-insensitive search. Default: false.",
+      },
     },
     required = { "pattern" },
   },
 }, function(args)
-  local workspace = get_workspace()
-  local search_dir = workspace
-
+  local search_dir = buffer_io.get_workspace()
   if args.path then
-    local resolved, err = resolve_path(args.path)
+    local resolved, err = buffer_io.resolve_path(args.path)
     if not resolved then
       error(err)
     end
     search_dir = resolved
   end
 
-  if vim.fn.executable("rg") == 1 then
-    local cmd = { "rg", "--no-heading", "--line-number", "--color=never", "--fixed-strings" }
-    if args.glob then
-      table.insert(cmd, "--glob")
-      table.insert(cmd, args.glob)
-    end
-    table.insert(cmd, "--")
-    table.insert(cmd, args.pattern)
-    table.insert(cmd, search_dir)
-
-    local rg_result = vim.system(cmd, { text = true, timeout = 15000 }):wait()
-    local results = {}
-
-    if rg_result.stdout and rg_result.stdout ~= "" then
-      for line in rg_result.stdout:gmatch("[^\n]+") do
-        local file, lnum, text = line:match("^(.+):(%d+):(.*)$")
-        if file then
-          if file:sub(1, #workspace) == workspace then
-            file = file:sub(#workspace + 2)
-          end
-          table.insert(results, {
-            file = file,
-            line = tonumber(lnum),
-            text = text,
-          })
-        end
-      end
-    end
-
-    return vim.json.encode(results)
-  end
-
-  local glob = args.glob or "**/*"
-  local escaped = vim.fn.escape(args.pattern, "/\\")
-
-  local saved_cwd = vim.fn.getcwd()
-  vim.cmd("cd " .. vim.fn.fnameescape(search_dir))
-  vim.cmd("silent! vimgrep /\\V" .. escaped .. "/j " .. glob)
-  vim.cmd("cd " .. vim.fn.fnameescape(saved_cwd))
-
-  local qflist = vim.fn.getqflist()
-  local results = {}
-
-  for _, item in ipairs(qflist) do
-    local file = ""
-    if item.bufnr and item.bufnr > 0 then
-      file = vim.api.nvim_buf_get_name(item.bufnr)
-      if file:sub(1, #workspace) == workspace then
-        file = file:sub(#workspace + 2)
-      end
-    end
-    table.insert(results, {
-      file = file,
-      line = item.lnum,
-      text = item.text,
-    })
-  end
+  local results = buffer_io.search_workspace({
+    pattern = args.pattern,
+    glob = args.glob,
+    search_dir = search_dir,
+    ignore_case = args.ignore_case == true,
+  })
 
   return vim.json.encode(results)
 end)
@@ -733,13 +556,13 @@ registry.register("diagnostics", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get LSP diagnostics (errors, warnings, hints) for the workspace or a specific file.",
+  description = "Get LSP diagnostics (errors, warnings, hints) for the workspace or a specific file (loads the file into a buffer if not yet open).",
   inputSchema = {
     type = "object",
     properties = {
       path = {
         type = "string",
-        description = "File path to get diagnostics for. Default: all open files.",
+        description = "File path to get diagnostics for. Default: all open buffers.",
       },
       severity = {
         type = "string",
@@ -749,18 +572,18 @@ registry.register("diagnostics", {
     },
   },
 }, function(args)
-  local workspace = get_workspace()
   local bufnr = nil
 
   if args.path then
-    local filepath, err = resolve_path(args.path)
+    local filepath, err = buffer_io.resolve_path(args.path)
     if not filepath then
       error(err)
     end
-    bufnr = vim.fn.bufnr(filepath)
-    if bufnr == -1 then
-      return vim.json.encode({})
+    local ensured, buf_err = buffer_io.ensure_buffer(filepath, { display_path = args.path })
+    if not ensured then
+      error(buf_err)
     end
+    bufnr = ensured
   end
 
   local opts = {}
@@ -781,10 +604,7 @@ registry.register("diagnostics", {
   for _, d in ipairs(diagnostics) do
     local file = ""
     if d.bufnr and vim.api.nvim_buf_is_valid(d.bufnr) then
-      file = vim.api.nvim_buf_get_name(d.bufnr)
-      if file:sub(1, #workspace) == workspace then
-        file = file:sub(#workspace + 2)
-      end
+      file = buffer_io.rel_path(vim.api.nvim_buf_get_name(d.bufnr))
     end
     table.insert(result, {
       file = file,

@@ -38,6 +38,26 @@ M.config = {
     env = {},
   },
   chat_height = 15,
+  -- Tool behavior & condensed-output defaults.
+  tools = {
+    -- List buffers opened automatically when a tool reads/inspects a file that
+    -- is not yet in Neovim's buffer list (visible in bufferline / :ls).
+    buflisted = true,
+    -- Default max lines returned by read_file / buffer_get_content when no
+    -- explicit end_line is requested.
+    read_limit = 100,
+    -- Default max entries returned by list_files.
+    list_limit = 100,
+    -- Default max matches/items returned by search, diagnostics, references,
+    -- symbols, quickfix, keymaps, and commands tools.
+    search_limit = 50,
+    -- Default max output lines returned by run / nvim_exec / nvim_eval / lua_exec.
+    exec_max_lines = 80,
+    -- Max characters per single match/preview line before clipping.
+    max_line_chars = 160,
+    -- Default max lines returned by lsp_hover unless verbose = true.
+    hover_max_lines = 40,
+  },
   -- Chat display options.
   chat = {
     -- Render agent reasoning (agent_thought_chunk) in the chat buffer.
@@ -87,6 +107,7 @@ function M.setup(opts)
   M._initialized = true
 
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+  require("agent-nvim.util").setup_tracking()
 
   vim.api.nvim_create_user_command("McpStart", function()
     M.start()

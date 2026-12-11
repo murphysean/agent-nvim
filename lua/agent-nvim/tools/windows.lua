@@ -1,4 +1,6 @@
 local registry = require("agent-nvim.mcp.registry")
+local buffer_io = require("agent-nvim.buffer_io")
+local util = require("agent-nvim.util")
 
 registry.register("window_list", {
   annotations = {
@@ -24,7 +26,7 @@ registry.register("window_list", {
     table.insert(result, {
       winid = win,
       bufnr = buf,
-      file = vim.api.nvim_buf_get_name(buf),
+      file = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf)),
       cursor_line = cursor[1],
       cursor_col = cursor[2],
       width = width,
@@ -59,20 +61,29 @@ registry.register("window_split", {
     },
   },
 }, function(args)
-  require("agent-nvim.util").ensure_code_window()
+  local prev_win = vim.api.nvim_get_current_win()
+  local keep_focus = util.in_interactive_chat_or_term()
+  local base_win = util.ensure_code_window(nil, { focus = true })
   local direction = args.direction or "horizontal"
   local cmd = direction == "vertical" and "vsplit" or "split"
 
-  if args.file then
-    vim.cmd(cmd .. " " .. vim.fn.fnameescape(args.file))
-  else
-    vim.cmd(cmd)
+  local new_win
+  vim.api.nvim_win_call(base_win, function()
+    if args.file then
+      vim.cmd(cmd .. " " .. vim.fn.fnameescape(args.file))
+    else
+      vim.cmd(cmd)
+    end
+    new_win = vim.api.nvim_get_current_win()
+  end)
+
+  if keep_focus and vim.api.nvim_win_is_valid(prev_win) then
+    vim.api.nvim_set_current_win(prev_win)
   end
 
-  local win = vim.api.nvim_get_current_win()
   return vim.json.encode({
-    winid = win,
-    bufnr = vim.api.nvim_win_get_buf(win),
+    winid = new_win,
+    bufnr = vim.api.nvim_win_get_buf(new_win),
   })
 end)
 
@@ -95,7 +106,10 @@ registry.register("window_close", {
     },
   },
 }, function(args)
-  local win = args.winid or vim.api.nvim_get_current_win()
+  local win = args.winid or util.find_code_window()
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    error("Target window not found")
+  end
   vim.api.nvim_win_close(win, false)
   return "Window closed"
 end)
@@ -125,7 +139,7 @@ registry.register("tab_list", {
       tabnr = tab,
       is_current = tab == current_tab,
       window_count = #wins,
-      current_file = vim.api.nvim_buf_get_name(buf),
+      current_file = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf)),
     })
   end
 

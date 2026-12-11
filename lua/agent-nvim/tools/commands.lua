@@ -1,4 +1,5 @@
 local registry = require("agent-nvim.mcp.registry")
+local util = require("agent-nvim.util")
 
 local function code_execution_allowed()
   local config = require("agent-nvim").config
@@ -127,7 +128,7 @@ registry.register("keymap_list", {
   local maps
 
   if args.buffer_local then
-    maps = vim.api.nvim_buf_get_keymap(0, mode)
+    maps = vim.api.nvim_buf_get_keymap(util.code_buf(), mode)
   else
     maps = vim.api.nvim_get_keymap(mode)
   end
@@ -164,7 +165,7 @@ registry.register("user_command_list", {
 }, function(args)
   local cmds
   if args.buffer_local then
-    cmds = vim.api.nvim_buf_get_commands(0, {})
+    cmds = vim.api.nvim_buf_get_commands(util.code_buf(), {})
   else
     cmds = vim.api.nvim_get_commands({})
   end
@@ -209,7 +210,7 @@ registry.register("option_get", {
   if args.scope == "global" then
     opts.scope = "global"
   elseif args.scope == "local" then
-    opts.buf = vim.api.nvim_get_current_buf()
+    opts.buf = util.code_buf()
   end
 
   local value = vim.api.nvim_get_option_value(args.name, opts)
@@ -248,7 +249,7 @@ registry.register("option_set", {
   if args.scope == "global" then
     opts.scope = "global"
   else
-    opts.buf = vim.api.nvim_get_current_buf()
+    opts.buf = util.code_buf()
   end
 
   vim.api.nvim_set_option_value(args.name, args.value, opts)

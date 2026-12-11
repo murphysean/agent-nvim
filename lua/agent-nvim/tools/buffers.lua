@@ -1,4 +1,43 @@
 local registry = require("agent-nvim.mcp.registry")
+local buffer_io = require("agent-nvim.buffer_io")
+local util = require("agent-nvim.util")
+
+local function resolve_target_buffer(args, opts)
+  opts = opts or {}
+  if args.buffer then
+    if not vim.api.nvim_buf_is_valid(args.buffer) then
+      error("Invalid buffer: " .. tostring(args.buffer))
+    end
+    if not vim.api.nvim_buf_is_loaded(args.buffer) then
+      vim.fn.bufload(args.buffer)
+    end
+    return args.buffer
+  end
+
+  if args.file then
+    local filepath, err = buffer_io.resolve_path(args.file, { allow_outside = opts.allow_outside })
+    if not filepath then
+      error(err)
+    end
+    local bufnr, buf_err = buffer_io.ensure_buffer(filepath, {
+      create = opts.create,
+      display_path = args.file,
+    })
+    if not bufnr then
+      error(buf_err)
+    end
+    return bufnr
+  end
+
+  local bufnr = util.code_buf()
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    error("Invalid buffer")
+  end
+  if not vim.api.nvim_buf_is_loaded(bufnr) then
+    vim.fn.bufload(bufnr)
+  end
+  return bufnr
+end
 
 registry.register("buffer_list", {
   annotations = {
@@ -32,7 +71,7 @@ registry.register("buffer_list", {
 
         table.insert(result, {
           bufnr = buf,
-          name = name ~= "" and name or "[No Name]",
+          name = name ~= "" and buffer_io.rel_path(name) or "[No Name]",
           modified = modified,
           loaded = loaded,
           line_count = line_count,
@@ -50,8 +89,8 @@ registry.register("buffer_get_content", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get the content of a buffer with line numbers. Returns numbered lines (like 'cat -n') "
-    .. "so you can orient yourself in the file. Use this before buffer_edit to see the current content.",
+  description = "Get the content of a buffer with line numbers. Defaults to the active code buffer. "
+    .. "Opens the file into a buffer if `file` is passed and not yet open.",
   inputSchema = {
     type = "object",
     properties = {
@@ -74,30 +113,9 @@ registry.register("buffer_get_content", {
     },
   },
 }, function(args)
-  local bufnr = args.buffer
-
-  if not bufnr and args.file then
-    bufnr = vim.fn.bufnr(args.file)
-    if bufnr == -1 then
-      vim.cmd("badd " .. vim.fn.fnameescape(args.file))
-      bufnr = vim.fn.bufnr(args.file)
-    end
-  end
-
-  if not bufnr then
-    bufnr = vim.api.nvim_get_current_buf()
-  end
-
-  if not vim.api.nvim_buf_is_valid(bufnr) then
-    error("Invalid buffer")
-  end
-
-  if not vim.api.nvim_buf_is_loaded(bufnr) then
-    vim.fn.bufload(bufnr)
-  end
-
+  local bufnr = resolve_target_buffer(args)
   local total_lines = vim.api.nvim_buf_line_count(bufnr)
-  local start_idx = (args.start_line or 1) - 1
+  local start_idx = math.max(0, (args.start_line or 1) - 1)
   local end_idx = args.end_line or total_lines
   local lines = vim.api.nvim_buf_get_lines(bufnr, start_idx, end_idx, false)
 
@@ -107,7 +125,8 @@ registry.register("buffer_get_content", {
     table.insert(numbered, string.format("%4d\t%s", line_num, line))
   end
 
-  local header = string.format("File: %s (%d lines total)", vim.api.nvim_buf_get_name(bufnr), total_lines)
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  local header = string.format("File: %s (%d lines total)", buffer_io.rel_path(name), total_lines)
   return header .. "\n" .. table.concat(numbered, "\n")
 end)
 
@@ -119,7 +138,7 @@ registry.register("buffer_open", {
     idempotentHint = true,
     openWorldHint = false,
   },
-  description = "Open a file in a new buffer and optionally jump to a specific line",
+  description = "Open a file in a buffer inside the code window and optionally jump to a specific line",
   inputSchema = {
     type = "object",
     properties = {
@@ -139,14 +158,18 @@ registry.register("buffer_open", {
     required = { "file" },
   },
 }, function(args)
-  require("agent-nvim.util").ensure_code_window()
-  vim.api.nvim_cmd({ cmd = "edit", args = { args.file } }, {})
-  local bufnr = vim.api.nvim_get_current_buf()
-
-  if args.line then
-    local col = (args.column or 1) - 1
-    vim.api.nvim_win_set_cursor(0, { args.line, col })
-  end
+  local win = util.ensure_code_window(nil, { focus = false })
+  local bufnr
+  vim.api.nvim_win_call(win, function()
+    vim.api.nvim_cmd({ cmd = "edit", args = { args.file } }, {})
+    bufnr = vim.api.nvim_get_current_buf()
+    if args.line then
+      local total = math.max(1, vim.api.nvim_buf_line_count(bufnr))
+      local lnum = math.max(1, math.min(args.line, total))
+      local col = math.max(0, (args.column or 1) - 1)
+      pcall(vim.api.nvim_win_set_cursor, win, { lnum, col })
+    end
+  end)
 
   return vim.json.encode({
     bufnr = bufnr,
@@ -184,10 +207,11 @@ registry.register("buffer_close", {
 }, function(args)
   local bufnr = args.buffer
   if not bufnr and args.file then
-    bufnr = vim.fn.bufnr(args.file)
+    local filepath = buffer_io.resolve_path(args.file, { allow_outside = true })
+    bufnr = filepath and buffer_io.find_open_buffer(filepath) or nil
   end
 
-  if not bufnr or bufnr == -1 then
+  if not bufnr or bufnr == -1 or not vim.api.nvim_buf_is_valid(bufnr) then
     error("Buffer not found")
   end
 
@@ -204,17 +228,14 @@ registry.register("buffer_edit", {
     idempotentHint = false,
     openWorldHint = false,
   },
-  description = "Edit a buffer by finding an exact string match and replacing it. "
-    .. "Provide the exact text you want to change (before) and what to replace it with (after). "
-    .. "The 'before' text must appear exactly once in the buffer — if it matches zero or multiple times, "
-    .. "the tool returns an error asking you to provide more context to disambiguate. "
-    .. "Always read the buffer first to ensure you have the current content.",
+  description = "Edit a buffer in memory (without saving to disk) by finding an exact string match and replacing it. "
+    .. "Defaults to the active code buffer. Preserves extmarks, folds, and undo granularity.",
   inputSchema = {
     type = "object",
     properties = {
       buffer = {
         type = "integer",
-        description = "Buffer number. Default: current buffer.",
+        description = "Buffer number. Default: active code buffer.",
       },
       file = {
         type = "string",
@@ -232,92 +253,16 @@ registry.register("buffer_edit", {
     required = { "before", "after" },
   },
 }, function(args)
-  local bufnr = args.buffer
-
-  if not bufnr and args.file then
-    bufnr = vim.fn.bufnr(args.file)
-    if bufnr == -1 then
-      vim.cmd("badd " .. vim.fn.fnameescape(args.file))
-      bufnr = vim.fn.bufnr(args.file)
-    end
+  local bufnr = resolve_target_buffer(args)
+  local plan, plan_err = buffer_io.plan_replace(bufnr, args.before, args.after)
+  if not plan then
+    error(plan_err)
   end
 
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
-
-  if not vim.api.nvim_buf_is_valid(bufnr) then
-    error("Invalid buffer")
-  end
-
-  if not vim.api.nvim_buf_is_loaded(bufnr) then
-    vim.fn.bufload(bufnr)
-  end
-
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local content = table.concat(lines, "\n")
-
-  local before = args.before
-  local after = args.after
-
-  local start_pos, end_pos = content:find(before, 1, true)
-  if not start_pos then
-    local preview_lines = {}
-    for i, line in ipairs(lines) do
-      if i <= 20 then
-        table.insert(preview_lines, string.format("%4d | %s", i, line))
-      end
-    end
-    local preview = table.concat(preview_lines, "\n")
-    error(
-      "No match found for the provided 'before' text. "
-        .. "The text may have changed since you last read the buffer, or there may be a whitespace mismatch.\n\n"
-        .. "Current buffer content (first 20 lines):\n"
-        .. preview
-    )
-  end
-
-  local second_start = content:find(before, end_pos + 1, true)
-  if second_start then
-    local function line_of(pos)
-      local count = 1
-      for i = 1, pos - 1 do
-        if content:sub(i, i) == "\n" then
-          count = count + 1
-        end
-      end
-      return count
-    end
-    error(
-      string.format(
-        "Multiple matches found (at line %d and line %d). "
-          .. "Include more surrounding context in 'before' to uniquely identify the text you want to change.",
-        line_of(start_pos),
-        line_of(second_start)
-      )
-    )
-  end
-
-  local new_content = content:sub(1, start_pos - 1) .. after .. content:sub(end_pos + 1)
-  local new_lines = vim.split(new_content, "\n", { plain = true })
-  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, new_lines)
-
-  local old_line_count = #lines
-  local new_line_count = #new_lines
-  local line_diff = new_line_count - old_line_count
-
-  local function line_of(pos)
-    local count = 1
-    for i = 1, pos - 1 do
-      if content:sub(i, i) == "\n" then
-        count = count + 1
-      end
-    end
-    return count
-  end
-
-  local start_line = line_of(start_pos)
-  local result_msg = string.format("Edit applied at line %d", start_line)
-  if line_diff ~= 0 then
-    result_msg = result_msg .. string.format(" (%+d lines)", line_diff)
+  local new_line_count = buffer_io.apply_plan(bufnr, plan)
+  local result_msg = string.format("Edit applied at line %d", plan.start_line)
+  if plan.line_delta ~= 0 then
+    result_msg = result_msg .. string.format(" (%+d lines)", plan.line_delta)
   end
   result_msg = result_msg .. string.format(". Buffer now has %d lines.", new_line_count)
 
