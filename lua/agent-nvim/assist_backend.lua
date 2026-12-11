@@ -75,7 +75,7 @@ local function via_acp(system_prompt, user_text, callback)
   sess = AcpSession.new({
     spawn = {
       command = cfg.acp.command,
-      args = cfg.acp.args or { "acp" },
+      args = require("agent-nvim.acp.args").for_command(cfg.acp.command, cfg.acp.args),
       env = cfg.acp.env or {},
     },
     cwd = vim.fn.getcwd(),

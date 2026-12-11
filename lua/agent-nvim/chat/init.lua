@@ -14,8 +14,9 @@ local function default_spawn()
   local acp_cfg = cfg.acp or {}
   return {
     command = acp_cfg.command or "goose",
-    -- No builtins: the agent gets ONLY the nvim tools via the MCP bridge.
-    args = acp_cfg.args or { "acp" },
+    -- Builtins off: the agent gets ONLY the nvim tools via the MCP bridge.
+    -- Enforced even if the user overrides acp.args without the flag.
+    args = require("agent-nvim.acp.args").for_command(acp_cfg.command or "goose", acp_cfg.args),
     env = acp_cfg.env or {},
   }
 end

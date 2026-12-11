@@ -45,9 +45,10 @@ an agent process and gives it access back to Neovim's MCP tools.
       log_level = "info",           -- "debug", "info", "warning", "error"
       acp = {
         command = "goose",
-        -- No --with-builtin: the agent gets ONLY the nvim tools via the MCP
-        -- bridge (no developer/editor/shell builtins).
-        args = { "acp" },
+        -- --no-builtins is enforced on every goose spawn: the agent gets
+        -- ONLY the nvim tools via the MCP bridge (no builtins). Injected
+        -- even if you pass args = { "acp" } yourself.
+        args = { "acp", "--no-builtins" },
         env = {},
       },
       chat_height = 15,             -- Chat split height in lines

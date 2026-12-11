@@ -29,11 +29,12 @@ M.config = {
   -- client cannot render.
   review_via_client = true,
   -- ACP chat: spawn config for the agent. Set to nil to disable.
-  -- No `--with-builtin` is passed: the agent gets ONLY the nvim tools exposed
-  -- through the agent-nvim MCP bridge (no developer/editor/shell builtins).
+  -- The agent runs with `--no-builtins` (enforced on every spawn path, even
+  -- if overridden here): it gets ONLY the nvim tools exposed through the
+  -- agent-nvim MCP bridge (no developer/editor/shell builtins).
   acp = {
     command = "goose",
-    args = { "acp" },
+    args = { "acp", "--no-builtins" },
     env = {},
   },
   chat_height = 15,
@@ -203,7 +204,7 @@ function M.setup(opts)
     local sess = AcpSession.new({
       spawn = {
         command = "goose",
-        args = { "acp" },
+        args = { "acp", "--no-builtins" },
       },
       cwd = vim.fn.getcwd(),
       plugin_dir = M.plugin_dir(),

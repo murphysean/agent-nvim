@@ -141,7 +141,7 @@ These are claimed dynamically per-buffer and released when the client disconnect
 
 ## ACP Chat
 
-The plugin includes a built-in chat UI powered by the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). It spawns an agent (default: `goose acp`) and gives it access back to your Neovim instance via the MCP HTTP server.
+The plugin includes a built-in chat UI powered by the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). It spawns an agent (default: `goose acp --no-builtins`) and gives it access back to your Neovim instance via the MCP HTTP server. `--no-builtins` is forced on every goose spawn the plugin makes, so the agent's only tool surface is the nvim tools exposed through the MCP bridge — goose's built-in developer/shell/editor extensions are not loaded. (Requires goose with the `--no-builtins` flag, e.g. goose 1.63.0+. If you want specific builtins alongside the nvim tools, pass them explicitly, e.g. `args = { "acp", "--with-builtin", "developer" }` — `--no-builtins` is added for you and composes with `--with-builtin`.)
 
 Open with `:AcpChat` or `<leader>aa`. Toggle with `<leader>at`.
 
@@ -321,9 +321,15 @@ cost of showing raw `**` and `` ` `` markers until it finishes.
 require("agent-nvim").setup({
   acp = {
     command = "goose",
-    -- No --with-builtin: the agent gets ONLY the nvim tools via the MCP
-    -- bridge (no developer/editor/shell builtins).
-    args = { "acp" },
+    -- --no-builtins is enforced on every goose spawn: the agent gets ONLY the
+    -- nvim tools via the MCP bridge (no developer/editor/shell builtins).
+    -- You don't need to spell it out — it is injected even if you pass
+    -- args = { "acp" } yourself.
+    args = { "acp", "--no-builtins" },
+    -- Environment merged over the inherited environment for the spawned
+    -- goose. Use this to pick the provider/model without touching your
+    -- global goose config, e.g.:
+    --   env = { GOOSE_PROVIDER = "ollama_cloud", GOOSE_MODEL = "glm-5.1" },
     env = {},
   },
   chat_height = 15,  -- height of the chat split in lines
