@@ -229,6 +229,26 @@ function M.new(opts)
     nav.goto_symbol_under_cursor()
   end, { buffer = buf, desc = "acp-chat: goto function/symbol definition" })
 
+  vim.keymap.set("n", "za", function()
+    ui.toggle_tool_fold(chat)
+  end, { buffer = buf, desc = "acp-chat: toggle tool output fold" })
+
+  vim.keymap.set("n", "zo", function()
+    ui.toggle_tool_fold(chat, nil, true)
+  end, { buffer = buf, desc = "acp-chat: expand tool output" })
+
+  vim.keymap.set("n", "zc", function()
+    ui.toggle_tool_fold(chat, nil, false)
+  end, { buffer = buf, desc = "acp-chat: collapse tool output" })
+
+  vim.keymap.set("n", "zR", function()
+    ui.set_all_tool_folds(chat, true)
+  end, { buffer = buf, desc = "acp-chat: expand all tool outputs" })
+
+  vim.keymap.set("n", "zM", function()
+    ui.set_all_tool_folds(chat, false)
+  end, { buffer = buf, desc = "acp-chat: collapse all tool outputs" })
+
   vim.keymap.set("n", "i", function()
     input.focus()
   end, { buffer = buf, desc = "acp-chat: focus terminal prompt composer" })

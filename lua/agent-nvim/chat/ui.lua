@@ -978,6 +978,43 @@ local function result_body(update)
   return nil
 end
 
+--- Full displayable lines for a tool result (used when expanding a folded tool
+--- card via `<Tab>` / `za`). Prefers diff hunks when present, then result_body.
+local function full_result_lines(update)
+  local diff_lines = {}
+  for _, block in ipairs(update.content or {}) do
+    if block.type == "diff" then
+      if block.path then
+        table.insert(diff_lines, "    diff: " .. tostring(block.path))
+      end
+      if type(block.oldText) == "string" and block.oldText ~= "" then
+        for _, l in ipairs(vim.split((block.oldText:gsub("\n$", "")), "\n", { plain = true })) do
+          table.insert(diff_lines, "    - " .. l)
+        end
+      end
+      if type(block.newText) == "string" and block.newText ~= "" then
+        for _, l in ipairs(vim.split((block.newText:gsub("\n$", "")), "\n", { plain = true })) do
+          table.insert(diff_lines, "    + " .. l)
+        end
+      end
+    end
+  end
+  if #diff_lines > 0 then
+    return diff_lines
+  end
+
+  local body = result_body(update)
+  if not body then
+    return {}
+  end
+  local raw = vim.split((body:gsub("%s+$", "")), "\n", { plain = true })
+  local out = {}
+  for _, line in ipairs(raw) do
+    table.insert(out, "    " .. line)
+  end
+  return out
+end
+
 --- Preview lines shown inside a card: up to `max` lines of the result body,
 --- indented and clipped to the window so they never wrap, followed by an
 --- elision marker when the body was longer.
@@ -1132,26 +1169,40 @@ local function render_tool_call_lines(chat, update)
   end
 
   local is_err = status == "failed"
-  local previews = is_err and {} or preview_lines(update, opts.tool_preview_lines or 3)
+  local full_lines = full_result_lines(update)
+  local fold_enabled = opts.fold_tool_output ~= false
+  local previews = {}
+  if not is_err and not fold_enabled then
+    previews = preview_lines(update, opts.tool_preview_lines or 3)
+  end
   local summary = format_result(update)
+  local base_close = format_close_line(chat, name, update, summary)
 
   if not cards then
     -- Plain mode: a single result line, no card rules.
-    local row = M.insert_above_prompt(buf, { format_close_line(chat, name, update, summary) }) or 0
+    local row = M.insert_above_prompt(buf, { base_close }) or 0
     entry.close_line = row
     hl_rows(buf, row, 1, is_err and "AgentNvimToolError" or "AgentNvimToolResult")
     M.add_block(chat, "tool_result", row)
     return
   end
 
-  -- Inside a card: the result line, then its preview lines.
-  local block = { format_close_line(chat, name, update, summary) }
+  local fold_badge = (#full_lines > 0 and not is_err) and string.format("  [+%dL, za]", #full_lines) or ""
+  local header_line = base_close .. fold_badge
+  local block = { header_line }
   for _, p in ipairs(previews) do
     block[#block + 1] = p
   end
   local row = M.insert_above_prompt(buf, block)
   if row then
     entry.close_line = row
+    entry.is_err = is_err
+    entry.header_base = base_close
+    entry.full_lines = full_lines
+    entry.collapsed_previews = previews
+    entry.body_count = #previews
+    entry.expanded = false
+    entry.header_mark = vim.api.nvim_buf_set_extmark(buf, NS, row, 0, { right_gravity = false })
     hl_rows(buf, row, 1, is_err and "AgentNvimToolError" or "AgentNvimToolResult")
     if #previews > 0 then
       hl_rows(buf, row + 1, #previews, "AgentNvimToolResult")
@@ -1174,6 +1225,101 @@ local function render_tool_call_lines(chat, update)
       end
     end
   end
+end
+
+local function apply_tool_fold(chat, entry, expand)
+  local buf = chat.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  if not entry or not entry.header_mark or not entry.full_lines or #entry.full_lines == 0 then
+    return false
+  end
+  if entry.expanded == expand then
+    return false
+  end
+
+  local pos = vim.api.nvim_buf_get_extmark_by_id(buf, NS, entry.header_mark, {})
+  local hrow = pos[1]
+  if not hrow then
+    return false
+  end
+
+  local old_count = entry.body_count or 0
+  local new_body = expand and entry.full_lines or (entry.collapsed_previews or {})
+  local badge = expand and string.format("  [-%dL]", #entry.full_lines)
+    or string.format("  [+%dL, za]", #entry.full_lines)
+  local replacement = { (entry.header_base or "") .. badge }
+  for _, l in ipairs(new_body) do
+    table.insert(replacement, l)
+  end
+
+  with_modifiable(buf, function()
+    vim.api.nvim_buf_set_lines(buf, hrow, hrow + 1 + old_count, false, replacement)
+  end)
+
+  entry.expanded = expand
+  entry.body_count = #new_body
+  hl_rows(buf, hrow, 1, entry.is_err and "AgentNvimToolError" or "AgentNvimToolResult")
+  if #new_body > 0 then
+    hl_rows(buf, hrow + 1, #new_body, "AgentNvimToolResult")
+  end
+  return true
+end
+
+--- Toggle (or explicitly set via `force_expand`) the tool result fold under `row_0idx`.
+function M.toggle_tool_fold(chat, row_0idx, force_expand)
+  if not chat or not chat.tool_lines or not vim.api.nvim_buf_is_valid(chat.buf) then
+    return false
+  end
+  if row_0idx == nil then
+    row_0idx = vim.api.nvim_win_get_cursor(0)[1] - 1
+  end
+
+  for _, entry in pairs(chat.tool_lines) do
+    if entry.header_mark and entry.full_lines and #entry.full_lines > 0 then
+      local pos = vim.api.nvim_buf_get_extmark_by_id(chat.buf, NS, entry.header_mark, {})
+      local hrow = pos[1]
+      if hrow then
+        local last_row = hrow + (entry.body_count or 0)
+        if row_0idx >= hrow and row_0idx <= last_row then
+          local target = force_expand
+          if target == nil then
+            target = not entry.expanded
+          end
+          return apply_tool_fold(chat, entry, target)
+        end
+      end
+    end
+  end
+  return false
+end
+
+--- Expand (`expand = true`) or collapse (`expand = false`) all tool results in `chat`.
+function M.set_all_tool_folds(chat, expand)
+  if not chat or not chat.tool_lines or not vim.api.nvim_buf_is_valid(chat.buf) then
+    return 0
+  end
+  local ordered = {}
+  for _, entry in pairs(chat.tool_lines) do
+    if entry.header_mark and entry.full_lines and #entry.full_lines > 0 then
+      local pos = vim.api.nvim_buf_get_extmark_by_id(chat.buf, NS, entry.header_mark, {})
+      if pos[1] then
+        table.insert(ordered, { row = pos[1], entry = entry })
+      end
+    end
+  end
+  -- Process bottom-to-top so line indices stay stable.
+  table.sort(ordered, function(a, b)
+    return a.row > b.row
+  end)
+  local changed = 0
+  for _, item in ipairs(ordered) do
+    if apply_tool_fold(chat, item.entry, expand) then
+      changed = changed + 1
+    end
+  end
+  return changed
 end
 
 --- Render or update a tool_call card.
@@ -1404,7 +1550,7 @@ local function chat_winbar()
       table.insert(parts, "%#WinBarNC#[" .. c.id .. "]%* ")
     end
   end
-  table.insert(parts, "%#Comment# · CR/gf:goto file  gd:goto symbol  i:input  q:hide%*")
+  table.insert(parts, "%#Comment# · CR/gf:file  gd:symbol  za/zR/zM:fold  i:input  q:hide%*")
   return table.concat(parts, "")
 end
 

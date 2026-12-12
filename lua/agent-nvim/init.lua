@@ -89,8 +89,13 @@ M.config = {
     -- arrows and a few preview lines of the result. Set false for plain
     -- "Tool Call:"/"Tool Result:" lines.
     tool_cards = true,
-    -- Lines of result body shown inside a card before eliding.
+    -- Lines of result body shown inside a card before eliding (used when
+    -- fold_tool_output = false).
     tool_preview_lines = 3,
+    -- Collapse tool result bodies to a single summary line by default; press
+    -- `<Tab>` or `za` on any tool result to expand/collapse its full output
+    -- (`zR` / `zM` for all).
+    fold_tool_output = true,
     -- Show the ▸ (call) / ◂ (result) direction arrows.
     card_arrows = true,
     -- Rule drawn between turns (and between agent-loop steps within a turn).
