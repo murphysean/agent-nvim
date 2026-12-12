@@ -29,13 +29,21 @@ local ANSI = {
   bold_yellow = "\27[1;33m",
   bold_green = "\27[1;32m",
   dim = "\27[2m",
-  clear_line = "\r\27[2K",
+  clear_to_eos = "\27[J",
 }
+
+local CONT_PLAIN = "  … "
+local CONT_ANSI = "\27[2m  … \27[0m"
 
 local composer = {
   buf = nil,
   chan = nil,
   win = nil,
+  init_width = nil,
+  -- 0-indexed screen row of the terminal cursor relative to the top row of the
+  -- active prompt block, so redraws can move back to row 0 and `\27[J` cleanly
+  -- when input wraps across multiple terminal rows.
+  cursor_row = 0,
   -- Per-chat draft buffers: chat_id -> { text = string, cursor = int }
   drafts = {},
   history = {},
@@ -108,51 +116,243 @@ local function build_prompt()
   return color .. tag .. ANSI.reset .. hint .. " > ", tag .. hint_plain .. " > "
 end
 
---- Redraw the active editing line(s) in the terminal composer.
+--- Return `(width, height)` of the virtual terminal grid in columns and rows.
+local function term_dims()
+  local win = composer.win
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    if composer.buf and vim.api.nvim_buf_is_valid(composer.buf) then
+      local wid = vim.fn.bufwinid(composer.buf)
+      win = wid ~= -1 and wid or nil
+    end
+  end
+  if win and vim.api.nvim_win_is_valid(win) then
+    local info = vim.fn.getwininfo(win)[1]
+    local w = info and (info.width - (info.textoff or 0)) or vim.api.nvim_win_get_width(win)
+    local h = vim.api.nvim_win_get_height(win)
+    -- In headless mode (no attached UI), Neovim's terminal_check_size only sets
+    -- libvterm's width at nvim_open_term creation time.
+    if #vim.api.nvim_list_uis() == 0 and composer.init_width then
+      w = composer.init_width
+    end
+    return math.max(10, w), math.max(2, h)
+  end
+  return composer.init_width or math.max(10, vim.o.columns), 6
+end
+
+--- ANSI sequence that moves the terminal cursor from its current wrapped row
+--- back to `(prompt_origin_row, col 0)` and clears every row of the prompt
+--- block to the end of the screen.
+local function clear_prompt_block()
+  local row = composer.cursor_row or 0
+  composer.cursor_row = 0
+  if row > 0 then
+    return string.format("\r\27[%dA%s", row, ANSI.clear_to_eos)
+  end
+  return "\r" .. ANSI.clear_to_eos
+end
+
+--- Additional wrapped rows consumed by `plain_str` in a `width`-col terminal.
+--- Matches libvterm's VT100 deferred-wrap (`xenl`) behavior: exact multiples of
+--- `width` remain on row `floor((dw - 1) / width)` until the next character.
+local function wrap_extra_rows(plain_str, width)
+  local dw = vim.fn.strdisplaywidth(plain_str)
+  if dw <= 0 then
+    return 0
+  end
+  return math.floor((dw - 1) / width)
+end
+
+--- Clip a single long line horizontally around `col_byte` so `prefix_plain .. clipped`
+--- fits within `max_cols` display columns when a single line exceeds the entire
+--- terminal viewport height.
+local function window_long_line(line, col_byte, avail_cols)
+  avail_cols = math.max(8, avail_cols)
+  local before = line:sub(1, col_byte)
+  local after = line:sub(col_byte + 1)
+  local before_w = vim.fn.strdisplaywidth(before)
+  if vim.fn.strdisplaywidth(line) <= avail_cols then
+    return line, before_w
+  end
+
+  -- Keep the cursor comfortably near the right third of the visible window.
+  local keep_before = math.max(4, avail_cols - math.min(16, math.floor(avail_cols / 3)))
+  local start_byte = 1
+  if before_w > keep_before then
+    -- Walk backward by UTF-8 characters from `col_byte` until width <= keep_before - 1.
+    local acc = 0
+    local idx = #before
+    while idx >= 1 do
+      local b = before:byte(idx)
+      if b < 0x80 or b >= 0xC0 then
+        local ch = before:sub(idx, #before):match("^([%z\1-\127\194-\244][\128-\191]*)") or before:sub(idx, idx)
+        local cw = vim.fn.strdisplaywidth(ch)
+        if acc + cw > keep_before - 1 then
+          break
+        end
+        acc = acc + cw
+        start_byte = idx
+      end
+      idx = idx - 1
+    end
+  end
+
+  local left_ellipsis = start_byte > 1 and "…" or ""
+  local vis_before = left_ellipsis .. before:sub(start_byte)
+  local vis_before_w = vim.fn.strdisplaywidth(vis_before)
+  local rem = math.max(0, avail_cols - vis_before_w)
+
+  local vis_after = ""
+  if rem > 0 and #after > 0 then
+    if vim.fn.strdisplaywidth(after) <= rem then
+      vis_after = after
+    elseif rem == 1 then
+      vis_after = "…"
+    else
+      local acc = 0
+      local end_b = 0
+      local idx = 1
+      while idx <= #after do
+        local ch = after:sub(idx):match("^([%z\1-\127\194-\244][\128-\191]*)") or after:sub(idx, idx)
+        local cw = vim.fn.strdisplaywidth(ch)
+        if acc + cw > rem - 1 then
+          break
+        end
+        acc = acc + cw
+        end_b = idx + #ch - 1
+        idx = idx + #ch
+      end
+      vis_after = after:sub(1, end_b) .. "…"
+    end
+  end
+
+  return vis_before .. vis_after, vis_before_w
+end
+
+--- Redraw the active editing line(s) in the terminal composer, handling both
+--- soft-wrapped lines wider than the terminal and multi-line (`\n`) drafts
+--- without duplicating wrapped rows.
 function M.redraw()
   if not composer.chan or composer.chan <= 0 then
     return
   end
+  local width, height = term_dims()
+  local max_rows = math.max(1, height - 1)
   local draft = current_draft()
   local ansi_prompt, plain_prompt = build_prompt()
   local lines = vim.split(draft.text, "\n", { plain = true })
 
-  if #lines <= 1 then
-    local line = lines[1] or ""
-    local out = ANSI.clear_line .. ansi_prompt .. line
-    local back = #line - draft.cursor
-    if back > 0 then
-      out = out .. string.format("\27[%dD", back)
+  -- Locate which logical line and byte column holds `draft.cursor`.
+  local cur_line_idx = #lines
+  local col_in_line = #lines[#lines]
+  local pos = 0
+  for i, l in ipairs(lines) do
+    if draft.cursor <= pos + #l then
+      cur_line_idx = i
+      col_in_line = draft.cursor - pos
+      break
+    end
+    pos = pos + #l + 1
+  end
+
+  -- Measure total screen rows required to display all logical lines.
+  local total_rows = 0
+  for i, l in ipairs(lines) do
+    local p = (i == 1) and plain_prompt or CONT_PLAIN
+    total_rows = total_rows + wrap_extra_rows(p .. l, width) + 1
+  end
+
+  if total_rows <= max_rows then
+    -- Entire draft (including all soft wraps and hard newlines) fits inside the
+    -- terminal viewport: render every line naturally and position cursor in 2D.
+    local rendered = {}
+    local end_row = 0
+    local target_row = 0
+    local target_col = nil
+
+    for i, l in ipairs(lines) do
+      local p_ansi = (i == 1) and ansi_prompt or CONT_ANSI
+      local p_plain = (i == 1) and plain_prompt or CONT_PLAIN
+      table.insert(rendered, p_ansi .. l)
+
+      local extra = wrap_extra_rows(p_plain .. l, width)
+      if i == cur_line_idx then
+        if col_in_line == #l and i == #lines then
+          target_row = end_row + extra
+          target_col = nil
+        else
+          local cur_dw = vim.fn.strdisplaywidth(p_plain .. l:sub(1, col_in_line))
+          if col_in_line == #l then
+            target_row = end_row + extra
+            local rem = cur_dw % width
+            target_col = (cur_dw > 0 and rem == 0) and (width - 1) or rem
+          else
+            target_row = end_row + math.floor(cur_dw / width)
+            target_col = cur_dw % width
+          end
+        end
+      end
+
+      end_row = end_row + extra
+      if i < #lines then
+        end_row = end_row + 1
+      end
+    end
+
+    local out = clear_prompt_block() .. table.concat(rendered, "\r\n")
+    if target_col ~= nil then
+      out = out .. "\r"
+      if end_row > target_row then
+        out = out .. string.format("\27[%dA", end_row - target_row)
+      end
+      if target_col > 0 then
+        out = out .. string.format("\27[%dC", target_col)
+      end
+      composer.cursor_row = target_row
+    else
+      composer.cursor_row = end_row
     end
     term_write(out)
   else
-    -- For multiline drafts, render the currently edited final line cleanly with
-    -- a line-count indicator so terminal cursor movement stays single-row crisp.
-    local cur_line_idx = 1
-    local pos = 0
-    local col_in_line = draft.cursor
-    for i, l in ipairs(lines) do
-      if draft.cursor <= pos + #l then
-        cur_line_idx = i
-        col_in_line = draft.cursor - pos
-        break
-      end
-      pos = pos + #l + 1
-    end
+    -- Draft exceeds the terminal viewport height: render a bounded window around
+    -- the active line so the prompt origin never scrolls into unreachable
+    -- scrollback while editing.
+    local ml_plain = #lines > 1 and string.format("[L%d/%d] ", cur_line_idx, #lines) or ""
+    local ml_ansi = #lines > 1 and (ANSI.dim .. ml_plain .. ANSI.reset) or ""
+    local head_plain = plain_prompt .. ml_plain
+    local head_ansi = ansi_prompt .. ml_ansi
+    local head_w = vim.fn.strdisplaywidth(head_plain)
+    local max_total_cols = (max_rows * width) - 1
+    local avail_cols = math.max(8, max_total_cols - head_w)
+
     local active_line = lines[cur_line_idx] or ""
-    local ml_tag = string.format("%s[L%d/%d]%s ", ANSI.dim, cur_line_idx, #lines, ANSI.reset)
-    local out = ANSI.clear_line .. ansi_prompt .. ml_tag .. active_line
-    local back = #active_line - col_in_line
-    if back > 0 then
-      out = out .. string.format("\27[%dD", back)
+    local vis_line, vis_before_w = window_long_line(active_line, col_in_line, avail_cols)
+    local full_plain = head_plain .. vis_line
+    local end_row = wrap_extra_rows(full_plain, width)
+    local cur_dw = head_w + vis_before_w
+
+    local out = clear_prompt_block() .. head_ansi .. vis_line
+    if cur_dw < vim.fn.strdisplaywidth(full_plain) then
+      local target_row = math.floor(cur_dw / width)
+      local target_col = cur_dw % width
+      out = out .. "\r"
+      if end_row > target_row then
+        out = out .. string.format("\27[%dA", end_row - target_row)
+      end
+      if target_col > 0 then
+        out = out .. string.format("\27[%dC", target_col)
+      end
+      composer.cursor_row = target_row
+    else
+      composer.cursor_row = end_row
     end
     term_write(out)
   end
+
   composer.last_badge_sig = plain_prompt
 end
 
 local function echo_notice(msg)
-  term_write(ANSI.clear_line .. ANSI.dim .. "  " .. msg .. ANSI.reset .. "\r\n")
+  term_write(clear_prompt_block() .. ANSI.dim .. "  " .. msg .. ANSI.reset .. "\r\n")
   M.redraw()
 end
 
@@ -218,7 +418,7 @@ local function handle_slash_command(text)
     else
       local tag = (active and active.session and active.session:is_busy()) and "steering ↻" or "sent"
       term_write(
-        ANSI.clear_line
+        clear_prompt_block()
           .. ANSI.bold_yellow
           .. "  ["
           .. tag
@@ -284,7 +484,7 @@ local function handle_slash_command(text)
     return true
   elseif cmd == "help" or cmd == "h" or cmd == "?" then
     term_write(
-      ANSI.clear_line
+      clear_prompt_block()
         .. ANSI.dim
         .. "  Enter: send/queue · Ctrl-G: steer now · Ctrl-J / \\+Enter: newline · Ctrl-C: clear/cancel\r\n"
         .. "  /steer <msg> · /pop · /resume · /clear-queue · /cancel · /new · /next · /prev · /thinking"
@@ -339,7 +539,7 @@ local function submit_draft(opts)
   if #one_line > 96 then
     one_line = one_line:sub(1, 96) .. "…"
   end
-  term_write(ANSI.clear_line .. "  " .. badge_hl .. "[" .. badge .. "]" .. ANSI.reset .. " " .. one_line .. "\r\n")
+  term_write(clear_prompt_block() .. "  " .. badge_hl .. "[" .. badge .. "]" .. ANSI.reset .. " " .. one_line .. "\r\n")
 
   if opts.steer then
     chat_mod.steer(text)
@@ -529,6 +729,7 @@ local function process_key_stream(data)
         M.redraw()
         i = i + 1
       elseif b == 12 then -- Ctrl-L (clear terminal scrollback & redraw)
+        composer.cursor_row = 0
         term_write("\27[2J\27[H")
         M.redraw()
         i = i + 1
@@ -576,10 +777,28 @@ local function ensure_composer_buffer()
   return buf
 end
 
+local function configure_composer_win(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  pcall(vim.api.nvim_set_option_value, "number", false, { win = win })
+  pcall(vim.api.nvim_set_option_value, "relativenumber", false, { win = win })
+  pcall(vim.api.nvim_set_option_value, "signcolumn", "no", { win = win })
+  pcall(vim.api.nvim_set_option_value, "foldcolumn", "0", { win = win })
+  pcall(vim.api.nvim_set_option_value, "wrap", false, { win = win })
+end
+
 local function attach_virtual_term(buf)
   if composer.chan and composer.chan > 0 and vim.bo[buf].buftype == "terminal" then
     return
   end
+  if composer.win and vim.api.nvim_win_is_valid(composer.win) then
+    local info = vim.fn.getwininfo(composer.win)[1]
+    composer.init_width = info and (info.width - (info.textoff or 0)) or vim.api.nvim_win_get_width(composer.win)
+  else
+    composer.init_width = vim.o.columns
+  end
+  composer.cursor_row = 0
   composer.chan = vim.api.nvim_open_term(buf, {
     on_input = function(_, _, _, data)
       vim.schedule(function()
@@ -638,6 +857,7 @@ function M.show(opts)
       vim.api.nvim_win_set_buf(win, buf)
     end
     composer.win = win
+    configure_composer_win(composer.win)
     attach_virtual_term(buf)
   else
     local nvterm = has_nvchad_term()
@@ -650,15 +870,14 @@ function M.show(opts)
         buf = buf,
       })
       composer.win = vim.api.nvim_get_current_win()
+      configure_composer_win(composer.win)
       attach_virtual_term(buf)
     else
       vim.cmd("botright " .. tostring(height) .. "split")
       composer.win = vim.api.nvim_get_current_win()
       vim.api.nvim_win_set_buf(composer.win, buf)
       pcall(vim.api.nvim_set_option_value, "winfixheight", true, { win = composer.win })
-      pcall(vim.api.nvim_set_option_value, "number", false, { win = composer.win })
-      pcall(vim.api.nvim_set_option_value, "relativenumber", false, { win = composer.win })
-      pcall(vim.api.nvim_set_option_value, "signcolumn", "no", { win = composer.win })
+      configure_composer_win(composer.win)
       attach_virtual_term(buf)
     end
   end

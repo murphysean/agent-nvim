@@ -244,6 +244,105 @@ def run(client, check):
     check.check("chat transcript stays valid and listed while hidden", toggle_info["still_listed"] is True, toggle_info)
     check.check("second toggle re-opens chat workspace", toggle_info["reopened_vis"] is True, toggle_info)
 
+    check.section("5. regression: wrapped multi-row & multi-line drafts never duplicate lines in composer")
+    wrap_check = json.loads(
+        lua(
+            client,
+            """
+            local input = require('agent-nvim.chat.input')
+            -- Clear terminal screen first (Ctrl-L) so scrollback only holds this test
+            input.feed('\\f')
+
+            -- Type 185 characters one character at a time (wraps across 3 rows of 80-col terminal!)
+            local msg = string.rep('abcdefghij', 18) .. 'END_MARK'
+            for i = 1, #msg do
+              input.feed(msg:sub(i, i))
+            end
+
+            -- Move cursor left 95 chars (across wrap boundary!) and insert 'MID'
+            for _ = 1, 95 do
+              input.feed('\\27[D')
+            end
+            input.feed('MID')
+            vim.wait(50, function() return false end)
+
+            local tbuf = input.buffer()
+            local raw_lines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
+            -- Take lines from the active `[chat 1]` prompt downward (excluding earlier scrollback)
+            local prompt_start_row = nil
+            local prompt_occurrences = 0
+            for idx, l in ipairs(raw_lines) do
+              if l:find('%[chat 1', 1) then
+                prompt_start_row = prompt_start_row or idx
+                prompt_occurrences = prompt_occurrences + 1
+              end
+            end
+            local active_rows = {}
+            if prompt_start_row then
+              for idx = prompt_start_row, #raw_lines do
+                if vim.trim(raw_lines[idx]) ~= '' then
+                  table.insert(active_rows, raw_lines[idx])
+                end
+              end
+            end
+
+            -- Now clear draft with Ctrl-C, type 3 hard-newline lines via Ctrl-J (\\n)
+            input.feed('\\003')
+            input.feed('first_hard_line\\nsecond_hard_line\\nthird_hard_line')
+            vim.wait(50, function() return false end)
+            local ml_lines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
+            local ml_prompts = 0
+            local has_all_three = false
+            local joined_ml = table.concat(ml_lines, '\\n')
+            if joined_ml:find('first_hard_line', 1, true)
+              and joined_ml:find('second_hard_line', 1, true)
+              and joined_ml:find('third_hard_line', 1, true) then
+              has_all_three = true
+            end
+            for _, l in ipairs(ml_lines) do
+              if l:find('%[chat 1', 1) then
+                ml_prompts = ml_prompts + 1
+              end
+            end
+
+            -- Clear draft with Ctrl-C
+            input.feed('\\003')
+            vim.wait(50, function() return false end)
+            local cleared_lines = vim.api.nvim_buf_get_lines(tbuf, 0, -1, false)
+            local cleared_active = {}
+            local c_start = nil
+            for idx, l in ipairs(cleared_lines) do
+              if l:find('%[chat 1', 1) then
+                c_start = c_start or idx
+              end
+            end
+            if c_start then
+              for idx = c_start, #cleared_lines do
+                if vim.trim(cleared_lines[idx]) ~= '' then
+                  table.insert(cleared_active, cleared_lines[idx])
+                end
+              end
+            end
+
+            result = {
+              wrapped_row_count = #active_rows,
+              prompt_occurrences = prompt_occurrences,
+              non_blank = active_rows,
+              has_mid_and_end = table.concat(active_rows, ''):find('MID', 1, true) ~= nil
+                and table.concat(active_rows, ''):find('END_MARK', 1, true) ~= nil,
+              ml_prompts = ml_prompts,
+              has_all_three = has_all_three,
+              cleared_nonblank = #cleared_active,
+            }
+            """,
+        )
+    )
+    check.check("185-char wrapped message renders prompt prefix exactly ONCE (no duplication)", wrap_check["prompt_occurrences"] == 1, wrap_check)
+    check.check("185-char wrapped message occupies exactly 3 terminal rows", wrap_check["wrapped_row_count"] == 3, wrap_check)
+    check.check("mid-wrap cursor edit ('MID') and tail ('END_MARK') both intact", wrap_check["has_mid_and_end"] is True, wrap_check)
+    check.check("3-line Ctrl-J multiline draft renders all 3 lines with 1 prompt", wrap_check["has_all_three"] is True and wrap_check["ml_prompts"] == 1, wrap_check)
+    check.check("clearing multi-line draft erases all wrapped/continuation rows cleanly", wrap_check["cleared_nonblank"] == 1, wrap_check)
+
     lua(client, "require('agent-nvim.chat').close()")
 
 
