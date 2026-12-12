@@ -145,51 +145,69 @@ The plugin includes a built-in chat UI powered by the [Agent Client Protocol](ht
 
 Open with `:AcpChat` or `<leader>aa`. Toggle with `<leader>at`.
 
-### Chat Keybindings
+### Chat Architecture & Keybindings
 
-These are buffer-local to the chat window:
+Opening `:AcpChat` (`<leader>aa`) leverages your existing workspace rather than trapping input and output in one shared buffer:
 
-| Key | Mode | Action |
-|-----|------|--------|
-| `<C-s>` | n, i | **Send** the prompt |
-| `<CR>` | n | Focus the prompt (enter insert at bottom) |
-| `<CR>` | i | Insert a newline (multiline input) |
-| `]b` | n | Jump to next block (message, tool call, etc.) |
-| `[b` | n | Jump to previous block |
-| `q` | n | Hide the chat window (session stays alive) |
-| `<C-c>` | n | Cancel the in-flight agent turn |
+1. **Read-Only Listed Transcript Buffer (`ai-chat-1.md`)**: Placed in your main editor buffer area (appearing as a selectable tab in NvChad's `tabufline` / `:ls`). `modifiable = false` prevents accidental edits or undo corruption while streaming, while allowing normal visual selection/yanking and file/symbol jumps.
+2. **Bottom Terminal Input Composer**: Reuses or opens NvChad's bottom terminal slot (`nvchad.term` `"bo sp"`, falling back to a `botright` terminal split outside NvChad). Because input runs in a dedicated terminal buffer, you can type your next prompt while the LLM is actively responding, queue multiple follow-ups, or steer the agent mid-turn.
+
+#### Transcript Buffer Keybindings (`n` mode)
+
+| Key | Action |
+|-----|--------|
+| `<CR>` | Jump to file (`path:line:col`, markdown link, or tool card) or function/symbol under cursor (`<C-o>` returns to chat) |
+| `gf` / `gF` | Jump to file (`path:line:col`) under cursor |
+| `gd` | Jump to function/method/type definition under cursor (via LSP `workspace/symbol` + workspace definition fallback) |
+| `i` / `a` | Focus the bottom terminal prompt composer in Terminal mode |
+| `]b` / `[b` | Jump to next / previous block (message, tool card, status) |
+| `q` | Hide the chat composer and restore your code buffer (session & listed chat tab stay alive) |
+| `<C-c>` | Cancel the in-flight agent turn |
+
+#### Terminal Composer Controls (`t` mode)
+
+| Key / Command | Action |
+|---------------|--------|
+| `Enter` | **Send** prompt when idle, or **Queue** follow-up prompt while the agent is streaming |
+| `Ctrl-G` | **Steer immediately** — interrupts the in-flight turn (`session/cancel`) and immediately sends your steering prompt ahead of any queued prompts |
+| `Ctrl-J` / `Alt-Enter` / `\`+`Enter` | Insert a literal newline (multi-line pastes also stay unsubmitted until `Enter`) |
+| `Up` / `Down` | Recall previous prompts from history |
+| `Ctrl-C` | Clear current draft if non-empty, otherwise cancel the in-flight turn |
+| `<C-w>k` / `h` / `l` | Jump directly to adjacent editor/transcript windows from Terminal mode |
+| `/steer <msg>` | Interrupt current turn and steer immediately |
+| `/pop` | Pop the most recently queued prompt back into the composer for editing |
+| `/resume` / `/clear-queue` | Resume a paused queue (after manual cancel) or clear all queued prompts |
+| `/new` / `/next` / `/prev` | Create or cycle chat sessions |
+| `/thinking` | Toggle agent reasoning visibility |
+| `/help` | Show composer shortcuts |
 
 ### Chat UI Layout
 
 ```
-┌─────────────────────────────────────────────┐
-│  acp-chat [1*] [2]                          │  ← winbar tabs
-├─────────────────────────────────────────────┤
-│ # acp-chat session 1                        │
-│                                             │
-│  session ready (id=abc123)                  │
-│                                             │
-│   ────────────────────────────────────────  │
-│ │ you:                                      │
-│ │ Fix the error in main.rs                  │
-│   ────────────────────────────────────────  │
-│   ▸ read_file (path: src/main.rs)           │
-│   ▸ edit_file (path: src/main.rs)           │
-│   ◂ read_file (result: 42 lines total)      │
-│       1  use std::io;                       │
-│   ◂ edit_file (diff: src/main.rs)           │
-│   ────────────────────────────────────────  │
-│                                             │
-│   Done. Fixed the type mismatch on line 42. │
-│                                             │
-│  [turn end: end_turn]                       │
-│   ────────────────────────────────────────  │
-│                                             │
-│ > _                          [C-s to send]  │  ← prompt region
-└─────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│  [src/main.rs]  [ai-chat-1.md*]            ← buffer tabs │
+├──────────────────────────────────────────────────────────┤
+│  acp-chat [1*] · CR/gf:goto file  gd:goto symbol  i:input│
+├──────────────────────────────────────────────────────────┤
+│ # AI Chat #1                                             │
+│                                                          │
+│  session ready (id=abc123)                               │
+│   ────────────────────────────────────────               │
+│ │ you:                                                   │
+│ │ Fix the error in src/main.rs                           │
+│   ────────────────────────────────────────               │
+│   ▸ read_file (path: src/main.rs)                        │
+│   ◂ read_file (result: src/main.rs:1-42 of 42)           │
+│   ▸ edit_file (path: src/main.rs)                        │
+│   ◂ edit_file (result: Edited src/main.rs at line 42...) │
+│   ────────────────────────────────────────               │
+│   Fixed the type mismatch in `parse_header` at           │
+│   src/main.rs:42:5.                                      │
+│   [queued #1] Now run cargo test                         │
+├──────────────────────────────────────────────────────────┤
+│ [chat 1 · streaming · 1 queued] (Enter:queue ^G:steer) > │
+└──────────────────────────────────────────────────────────┘
 ```
-
-The prompt region supports multiline input — just type normally with `<CR>` for newlines, then `<C-s>` to send.
 
 #### Tool call output
 
@@ -332,7 +350,16 @@ require("agent-nvim").setup({
     --   env = { GOOSE_PROVIDER = "ollama_cloud", GOOSE_MODEL = "glm-5.1" },
     env = {},
   },
-  chat_height = 15,  -- height of the chat split in lines
+  chat_input_height = 6, -- height of the bottom terminal composer split (fallback when nvchad.term is absent)
+  tools = {
+    buflisted = true,       -- list auto-opened buffers in bufferline / :ls
+    read_limit = 100,       -- default lines returned by read_file / buffer_get_content
+    list_limit = 100,       -- default entries returned by list_files
+    search_limit = 50,      -- default matches for search, diagnostics, references, symbols, keymaps
+    exec_max_lines = 80,    -- default head+tail line cap for run / nvim_exec / eval
+    max_line_chars = 160,   -- max chars per preview/match line unless verbose=true
+    hover_max_lines = 40,   -- default max lines for lsp_hover unless verbose=true
+  },
   chat = {
     show_thinking = false,  -- render agent reasoning
     markdown = true,        -- treesitter highlighting for agent messages

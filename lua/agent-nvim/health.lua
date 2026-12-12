@@ -113,18 +113,37 @@ function M.check()
     vim.health.info("ACP chat disabled (config.acp not set)")
   end
 
-  -- Chat sessions
+  -- Chat sessions & terminal composer
   local chat_sessions = require("agent-nvim.chat.sessions")
   local chat_list = chat_sessions.list()
+  local has_nvterm = pcall(require, "nvchad.term")
+  vim.health.info(
+    "Chat terminal host: " .. (has_nvterm and "nvchad.term ('bo sp')" or "standard botright terminal split")
+  )
   if #chat_list > 0 then
     vim.health.ok(#chat_list .. " chat session(s)")
     for _, c in ipairs(chat_list) do
       local state = c.session and c.session:state() or "?"
-      vim.health.info("  Chat " .. c.id .. " [" .. state .. "]")
+      local busy = (c.session and c.session:is_busy()) and ", streaming" or ""
+      local q = (c.pending_queue and #c.pending_queue > 0) and string.format(", queued=%d", #c.pending_queue) or ""
+      vim.health.info("  Chat " .. c.id .. " [" .. state .. busy .. q .. "]")
     end
   else
     vim.health.info("No chat sessions")
   end
+
+  -- Tool defaults
+  local tcfg = require("agent-nvim.tools.format").cfg()
+  vim.health.info(
+    string.format(
+      "Tools: buffer-first (buflisted=%s, read_limit=%d, list_limit=%d, search_limit=%d, exec_max_lines=%d)",
+      tostring(tcfg.buflisted),
+      tcfg.read_limit,
+      tcfg.list_limit,
+      tcfg.search_limit,
+      tcfg.exec_max_lines
+    )
+  )
 
   -- Neovim servername (needed for stdio bridge fallback)
   local servername = vim.v.servername

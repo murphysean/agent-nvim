@@ -51,7 +51,16 @@ an agent process and gives it access back to Neovim's MCP tools.
         args = { "acp", "--no-builtins" },
         env = {},
       },
-      chat_height = 15,             -- Chat split height in lines
+      chat_input_height = 6,        -- Bottom terminal composer height
+      tools = {
+        buflisted = true,           -- List auto-opened buffers in :ls/tabufline
+        read_limit = 100,           -- Default lines per read_file call
+        list_limit = 100,           -- Default entries per list_files call
+        search_limit = 50,          -- Default matches for search/LSP/diagnostics
+        exec_max_lines = 80,        -- Default lines for run/nvim_exec/eval
+        max_line_chars = 160,       -- Per-line char cap unless verbose=true
+        hover_max_lines = 40,       -- Default lsp_hover line cap
+      },
     })
 <
 
@@ -98,6 +107,12 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 :AcpChatCancel                                                *:AcpChatCancel*
     Cancel the in-flight turn of the active chat session.
 
+:AcpChatSend {text}                                             *:AcpChatSend*
+    Send a prompt immediately if idle, or queue it if a turn is streaming.
+
+:AcpChatSteer {text}                                           *:AcpChatSteer*
+    Interrupt the in-flight turn and immediately steer the active chat session.
+
 :AcpChatClose                                                  *:AcpChatClose*
     Close the active chat session and terminate its agent.
 
@@ -107,27 +122,41 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 ==============================================================================
 4. CHAT                                                         *agent-nvim-chat*
 
-The chat UI is a bottom split buffer driven by ACP. The agent (default:
-goose) has access to all Neovim MCP tools via the running HTTP server.
+The chat UI uses a workspace-native dual-window layout driven by ACP:
+  1. A listed, read-only (`modifiable = false`) transcript buffer in your main
+     buffer area (selectable as a normal buffer tab in NvChad's `tabufline`).
+  2. A bottom terminal input composer window (reusing `nvchad.term` `"bo sp"`
+     when available, or a `botright` terminal split), allowing you to type,
+     queue follow-up prompts while the LLM streams, or steer mid-turn.
 
-KEYBINDINGS (buffer-local to chat window):~
+TRANSCRIPT KEYBINDINGS (normal mode):~
 
-    <C-s>       Send the prompt (insert or normal mode)
-    <CR>        Normal: focus the prompt. Insert: newline.
-    ]b          Jump to next block (message, tool call, status)
-    [b          Jump to previous block
-    q           Hide the chat window
+    <CR>        Goto file:line:col or function/symbol under cursor (<C-o> back)
+    gf / gF     Goto file:line:col under cursor
+    gd          Goto function/symbol definition (LSP workspace/symbol + search)
+    i / a       Focus the bottom terminal prompt composer
+    ]b / [b     Jump to next / previous block (message, tool card, status)
+    q           Hide composer and restore code buffer
     <C-c>       Cancel the in-flight agent turn
+
+TERMINAL COMPOSER CONTROLS (terminal mode):~
+
+    <CR>        Send prompt when idle, or Queue follow-up while streaming
+    <C-g>       Steer immediately (cancels active turn and sends steering msg)
+    <C-j>       Insert literal newline (or useAlt-Enter / trailing `\` + Enter)
+    <Up>/<Down> Recall prompt history
+    <C-c>       Clear draft if non-empty, otherwise cancel active turn
+    <C-w>k/h/l  Navigate directly to editor/transcript windows
+    /steer ...  Interrupt current turn and steer immediately
+    /pop        Pop last queued prompt back into composer for editing
+    /resume     Resume a paused queue after manual cancel
+    /clear-queue Drop all queued prompts
+    /new /next /prev /thinking /help
 
 GLOBAL KEYBINDINGS:~
 
-    <leader>aa  Open the chat window
-    <leader>at  Toggle the chat window
-
-MULTILINE INPUT:~
-
-The prompt region starts at the `> ` marker and extends to the end of the
-buffer. Type normally — <CR> inserts newlines. Press <C-s> to send.
+    <leader>aa  Open the chat workspace
+    <leader>at  Toggle the chat workspace
 
 MULTIPLE SESSIONS:~
 
@@ -283,19 +312,23 @@ from the 2026-07-28 era, so a modern client never activates them — point
 ==============================================================================
 6. TOOLS                                                       *agent-nvim-tools*
 
-43 tools exposed via MCP `tools/list`. Major categories:
+All tools operate buffer-first (preferring live open Neovim buffers, including
+unsaved edits, and loading unbuffered files into Neovim automatically without
+stealing terminal focus) and emit condensed output by default (overridden via
+`start_line`/`end_line`, `limit`, `max_lines`, or `verbose = true`).
 
 Buffers:      buffer_list, buffer_get_content, buffer_open, buffer_close,
               buffer_edit
-Files:        read_file, edit_file, write_file, list_files, search_files, run
+Files:        read_file, edit_file, write_file, list_files, search_files,
+              diagnostics, run
 Navigation:   cursor_get, cursor_set, search, mark_set, mark_get
-LSP:          lsp_goto_definition, lsp_references, lsp_hover, lsp_symbols,
-              lsp_workspace_symbols, lsp_rename, lsp_code_actions
+LSP:          lsp_get_clients, lsp_goto_definition, lsp_references, lsp_hover,
+              lsp_symbols, lsp_workspace_symbols, lsp_rename, lsp_code_actions
 Quickfix:     quickfix_set, quickfix_get, loclist_set
 Windows:      window_list, window_split, window_close, tab_list
-Terminal:     terminal_open, terminal_send
-Commands:     nvim_exec, nvim_eval, lua_exec, keymap_list, option_get,
-              option_set, nvim_info, notify
+Terminal:     terminal_open, terminal_send, terminal_read
+Commands:     nvim_exec, nvim_eval, lua_exec, keymap_list, user_command_list,
+              option_get, option_set, nvim_info, notify
 
 ==============================================================================
 7. RESOURCES                                               *agent-nvim-resources*
