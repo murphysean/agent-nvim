@@ -19,6 +19,46 @@ local state = {
   last_code_buf = nil,
 }
 
+--- Return the agent-nvim UI role of `win` ("chat" | "input" | nil).
+function M.window_role(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return nil
+  end
+  local ok, role = pcall(vim.api.nvim_win_get_var, win, "agent_nvim_role")
+  if ok and (role == "chat" or role == "input") then
+    return role
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.api.nvim_buf_is_valid(buf) then
+    if vim.bo[buf].filetype == "acpchat" then
+      return "chat"
+    end
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name:match("^acp%-chat%-input://") then
+      return "input"
+    end
+  end
+  return nil
+end
+
+--- Tag (or clear) the UI role of `win` ("chat" | "input" | nil).
+function M.set_window_role(win, role)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if role then
+    pcall(vim.api.nvim_win_set_var, win, "agent_nvim_role", role)
+  else
+    pcall(vim.api.nvim_win_del_var, win, "agent_nvim_role")
+  end
+end
+
+--- True when `win` belongs to the chat UI (transcript or input composer) and
+--- must never be repurposed by file/terminal/split tools.
+function M.is_protected_window(win)
+  return M.window_role(win) ~= nil
+end
+
 --- True when `buf` is a normal file/code buffer (not terminal, chat, tree, qf, etc.).
 function M.is_code_buf(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
@@ -40,12 +80,14 @@ function M.is_code_buf(buf)
 end
 
 --- Returns true if a window is suitable for code editing operations
---- (normal file buffers, not terminals, quickfix, floating popups, etc.)
+--- (normal file buffers, not terminals, chat UI, quickfix, floating popups, etc.)
 function M.is_code_window(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return false
   end
-  -- Floating windows are popups (cheatsheets, hover, completion, etc.)
+  if M.is_protected_window(win) then
+    return false
+  end
   local cfg = vim.api.nvim_win_get_config(win)
   if cfg.relative and cfg.relative ~= "" then
     return false
@@ -55,8 +97,7 @@ function M.is_code_window(win)
 end
 
 --- True if `win` is a main-area host window (non-floating, non-terminal,
---- non-sidebar/qf), such as a window currently displaying an `acpchat` buffer
---- in the main buffer area.
+--- non-sidebar/qf), including a window currently displaying an `acpchat` buffer.
 local function is_main_host_window(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return false
@@ -80,6 +121,10 @@ end
 --- True when the user's cursor is currently inside a terminal or chat buffer,
 --- where background tool calls must NOT steal window/mode focus.
 function M.in_interactive_chat_or_term()
+  local win = vim.api.nvim_get_current_win()
+  if M.is_protected_window(win) then
+    return true
+  end
   local buf = vim.api.nvim_get_current_buf()
   if not vim.api.nvim_buf_is_valid(buf) then
     return false
@@ -126,21 +171,28 @@ function M.setup_tracking()
 end
 
 --- Find an existing code window WITHOUT changing current window focus.
---- Returns winid (or nil if no code window is open).
+--- Never returns a protected chat/composer window unless `bufnr` itself is an
+--- `acpchat` buffer.
 function M.find_code_window(bufnr)
   M.setup_tracking()
+
+  local looking_for_chat = bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].filetype == "acpchat"
 
   if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     -- Prefer current tabpage first, then any tabpage.
     for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
       if vim.api.nvim_win_get_buf(win) == bufnr and is_main_host_window(win) then
-        return win, vim.api.nvim_get_current_tabpage()
+        if looking_for_chat or not M.is_protected_window(win) then
+          return win, vim.api.nvim_get_current_tabpage()
+        end
       end
     end
     for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
       for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
         if vim.api.nvim_win_get_buf(win) == bufnr and is_main_host_window(win) then
-          return win, tab
+          if looking_for_chat or not M.is_protected_window(win) then
+            return win, tab
+          end
         end
       end
     end
@@ -152,7 +204,6 @@ function M.find_code_window(bufnr)
   end
 
   if state.last_code_win and M.is_code_window(state.last_code_win) then
-    -- Check if still in current tabpage.
     for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
       if win == state.last_code_win then
         return win, vim.api.nvim_get_current_tabpage()
@@ -178,7 +229,8 @@ function M.find_code_window(bufnr)
 end
 
 --- Find the best main-area window (code window, or main window currently
---- showing a chat buffer) WITHOUT changing focus.
+--- showing a chat buffer) WITHOUT changing focus. Used only by chat UI /
+--- explicit user jumps from the chat transcript.
 function M.find_main_window(bufnr)
   local win, tab = M.find_code_window(bufnr)
   if win then
@@ -207,7 +259,7 @@ function M.code_buf()
     return cur
   end
 
-  if state.last_code_win and vim.api.nvim_win_is_valid(state.last_code_win) then
+  if state.last_code_win and M.is_code_window(state.last_code_win) then
     local wbuf = vim.api.nvim_win_get_buf(state.last_code_win)
     if M.is_code_buf(wbuf) then
       return wbuf
@@ -223,7 +275,6 @@ function M.code_buf()
     return vim.api.nvim_win_get_buf(win)
   end
 
-  -- Fall back to any loaded listed code buffer.
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if M.is_code_buf(b) and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buflisted then
       return b
@@ -243,7 +294,7 @@ end
 function M.code_cursor(bufnr)
   bufnr = bufnr or M.code_buf()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.api.nvim_win_get_buf(win) == bufnr then
+    if vim.api.nvim_win_get_buf(win) == bufnr and not M.is_protected_window(win) then
       local cur = vim.api.nvim_win_get_cursor(win)
       return bufnr, cur[1], cur[2], win
     end
@@ -258,21 +309,26 @@ function M.code_cursor(bufnr)
   return bufnr, 1, 0, nil
 end
 
---- Ensure a window suitable for code operations exists.
+--- Ensure a window suitable for code operations exists, NEVER clobbering
+--- protected chat/composer windows unless `opts.allow_chat_window == true`.
+---
 --- opts:
----   focus (boolean, default true unless user is in a terminal buffer and
----          opts.focus is nil): whether to switch current window focus to it.
+---   focus (boolean, default true unless user is in a terminal/chat buffer)
+---   allow_chat_window (boolean, default false)
 function M.ensure_code_window(bufnr, opts)
   opts = opts or {}
   local want_focus = opts.focus
   if want_focus == nil then
-    -- Preserve terminal focus during background tool runs unless explicitly
-    -- asked to focus (e.g. interactive diff review).
-    local cur_bt = vim.bo[vim.api.nvim_get_current_buf()].buftype
-    want_focus = (cur_bt ~= "terminal")
+    want_focus = not M.in_interactive_chat_or_term()
   end
 
-  local win, tab = M.find_main_window(bufnr)
+  local win, tab
+  if opts.allow_chat_window then
+    win, tab = M.find_main_window(bufnr)
+  else
+    win, tab = M.find_code_window(bufnr)
+  end
+
   if win then
     if want_focus then
       if tab and tab ~= vim.api.nvim_get_current_tabpage() then
@@ -283,27 +339,83 @@ function M.ensure_code_window(bufnr, opts)
     return win
   end
 
-  -- No suitable main window exists — create a split above any bottom terminal.
+  -- No unprotected code window exists yet. Create a fresh code window without
+  -- clobbering the chat transcript or bottom terminal composer.
   local prev_win = vim.api.nvim_get_current_win()
-  vim.cmd("topleft split")
-  vim.cmd("enew")
-  local new_win = vim.api.nvim_get_current_win()
-  state.last_code_win = new_win
-  if not want_focus and vim.api.nvim_win_is_valid(prev_win) then
-    vim.api.nvim_set_current_win(prev_win)
+  local prev_tab = vim.api.nvim_get_current_tabpage()
+  local cfg_ok, plugin = pcall(require, "agent-nvim")
+  local dedicated_tab = cfg_ok and plugin.config and plugin.config.tools and plugin.config.tools.dedicated_tab == true
+
+  local new_win
+  if dedicated_tab then
+    -- Reuse an existing non-chat tab if one already has a code window.
+    for _, t in ipairs(vim.api.nvim_list_tabpages()) do
+      for _, w in ipairs(vim.api.nvim_tabpage_list_wins(t)) do
+        if M.is_code_window(w) then
+          new_win = w
+          if want_focus then
+            vim.api.nvim_set_current_tabpage(t)
+            vim.api.nvim_set_current_win(w)
+          end
+          return w
+        end
+      end
+    end
+    vim.cmd("tabnew")
+    new_win = vim.api.nvim_get_current_win()
+    if not want_focus and vim.api.nvim_tabpage_is_valid(prev_tab) then
+      vim.api.nvim_set_current_tabpage(prev_tab)
+      if vim.api.nvim_win_is_valid(prev_win) then
+        vim.api.nvim_set_current_win(prev_win)
+      end
+    end
+  else
+    -- Split cleanly beside the chat transcript window (keeping the bottom
+    -- terminal composer pinned across the bottom).
+    local chat_win = nil
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if M.window_role(w) == "chat" then
+        chat_win = w
+        break
+      end
+    end
+    if chat_win and vim.api.nvim_win_is_valid(chat_win) then
+      vim.api.nvim_win_call(chat_win, function()
+        vim.cmd("leftabove vsplit")
+        vim.cmd("enew")
+        new_win = vim.api.nvim_get_current_win()
+      end)
+    else
+      vim.cmd("topleft split")
+      vim.cmd("enew")
+      new_win = vim.api.nvim_get_current_win()
+    end
+
+    if want_focus and new_win and vim.api.nvim_win_is_valid(new_win) then
+      vim.api.nvim_set_current_win(new_win)
+    elseif vim.api.nvim_win_is_valid(prev_win) then
+      vim.api.nvim_set_current_win(prev_win)
+    end
+  end
+
+  if new_win and vim.api.nvim_win_is_valid(new_win) then
+    state.last_code_win = new_win
   end
   return new_win
 end
 
---- Display `bufnr` in a code/main window and optionally position cursor,
---- without stealing focus from a terminal composer unless `opts.focus == true`.
+--- Display `bufnr` in a code window and optionally position cursor,
+--- without stealing focus from a terminal/chat window unless `opts.focus == true`.
 function M.show_buffer_in_code_window(bufnr, line, col, opts)
   opts = opts or {}
-  local win = M.ensure_code_window(bufnr, { focus = opts.focus })
+  local win = M.ensure_code_window(bufnr, {
+    focus = opts.focus,
+    allow_chat_window = opts.allow_chat_window,
+  })
   if vim.api.nvim_win_get_buf(win) ~= bufnr then
     vim.api.nvim_win_set_buf(win, bufnr)
   end
-  if M.is_code_buf(bufnr) then
+  if M.is_code_buf(bufnr) and not M.is_protected_window(win) then
     state.last_code_win = win
     state.last_code_buf = bufnr
   end

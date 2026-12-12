@@ -55,28 +55,11 @@ registry.register("terminal_open", {
   local prev_win = vim.api.nvim_get_current_win()
   local keep_focus = (args.focus ~= true) and util.in_interactive_chat_or_term()
   local direction = args.direction or "horizontal"
-  local nvterm = has_nvchad_term()
   local bufnr, chan
 
-  if nvterm then
-    local opts = {
-      id = "mcp_term_" .. nvchad_pos(direction),
-      pos = nvchad_pos(direction),
-    }
-    if args.command then
-      opts.cmd = args.command
-    end
-    nvterm.new(opts)
-    bufnr = vim.api.nvim_get_current_buf()
-    chan = vim.bo[bufnr].channel
-  else
+  local function open_in_split()
     if direction == "tab" then
       vim.cmd("tabnew")
-    elseif direction == "vertical" then
-      vim.cmd("vsplit")
-      if args.size then
-        vim.cmd("vertical resize " .. args.size)
-      end
     elseif direction == "float" then
       local width = math.floor(vim.o.columns * 0.8)
       local height = math.floor(vim.o.lines * 0.8)
@@ -93,10 +76,16 @@ registry.register("terminal_open", {
         border = "rounded",
       })
     else
-      vim.cmd("botright split")
-      if args.size then
-        vim.cmd("resize " .. args.size)
-      end
+      -- Anchor tool terminals relative to a code window so we never split
+      -- inside or clobber the protected chat transcript or bottom composer.
+      local anchor_win = util.ensure_code_window(nil, { focus = true })
+      local split_cmd = direction == "vertical" and "rightbelow vsplit" or "belowright split"
+      vim.api.nvim_win_call(anchor_win, function()
+        vim.cmd(split_cmd)
+        if args.size then
+          vim.cmd((direction == "vertical" and "vertical resize " or "resize ") .. args.size)
+        end
+      end)
     end
 
     local cmd = args.command and ("term " .. args.command) or "term"
@@ -104,6 +93,39 @@ registry.register("terminal_open", {
 
     bufnr = vim.api.nvim_get_current_buf()
     chan = vim.bo[bufnr].channel
+  end
+
+  local nvterm = has_nvchad_term()
+  -- Only delegate to nvchad.term for float/vertical, or when no chat composer
+  -- is occupying the bottom horizontal terminal slot.
+  local composer_visible = false
+  local ok_in, chat_input = pcall(require, "agent-nvim.chat.input")
+  if ok_in and chat_input and chat_input.is_visible then
+    composer_visible = chat_input.is_visible()
+  end
+
+  if nvterm and (direction == "float" or (direction == "vertical") or not composer_visible) then
+    local opts = {
+      id = "mcp_term_" .. nvchad_pos(direction),
+      pos = nvchad_pos(direction),
+    }
+    if args.command then
+      opts.cmd = args.command
+    end
+    -- Ensure nvterm splits relative to a non-protected window.
+    local anchor_win = util.ensure_code_window(nil, { focus = true })
+    if anchor_win and vim.api.nvim_win_is_valid(anchor_win) then
+      vim.api.nvim_set_current_win(anchor_win)
+    end
+    nvterm.new(opts)
+    bufnr = vim.api.nvim_get_current_buf()
+    chan = vim.bo[bufnr].channel
+  else
+    open_in_split()
+  end
+
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    vim.b[bufnr].agent_nvim_tool_term = true
   end
 
   if keep_focus and vim.api.nvim_win_is_valid(prev_win) then

@@ -54,7 +54,12 @@ local function jump_to(filepath, line, col)
   -- Record jumplist mark in the current window so `<C-o>` returns directly to
   -- the chat transcript line!
   pcall(vim.cmd, "normal! m'")
-  local win = util.show_buffer_in_code_window(bufnr, line or 1, math.max(0, (col or 1) - 1), { focus = true })
+  local win = util.show_buffer_in_code_window(
+    bufnr,
+    line or 1,
+    math.max(0, (col or 1) - 1),
+    { focus = true, allow_chat_window = true }
+  )
   if win and vim.api.nvim_win_is_valid(win) then
     vim.api.nvim_win_call(win, function()
       pcall(vim.cmd, "normal! zz")

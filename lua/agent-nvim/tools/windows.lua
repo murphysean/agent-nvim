@@ -26,7 +26,8 @@ registry.register("window_list", {
     local name = vim.api.nvim_buf_get_name(buf)
     local rel = name ~= "" and buffer_io.rel_path(name) or "[No Name]"
     local bt = vim.bo[buf].buftype
-    local role = bt ~= "" and (" [" .. bt .. "]") or ""
+    local ui_role = util.window_role(win)
+    local role = ui_role and (" [" .. ui_role .. ", protected]") or (bt ~= "" and (" [" .. bt .. "]") or "")
     local mark = win == cur_win and "*" or ""
 
     table.insert(
@@ -113,12 +114,19 @@ registry.register("window_close", {
         type = "integer",
         description = "Window ID to close. Default: active code window.",
       },
+      force = {
+        type = "boolean",
+        description = "Allow closing protected chat/composer windows when explicitly targeted. Default false.",
+      },
     },
   },
 }, function(args)
   local win = args.winid or util.find_code_window()
   if not win or not vim.api.nvim_win_is_valid(win) then
     error("Target window not found")
+  end
+  if util.is_protected_window(win) and args.force ~= true then
+    error(string.format("Window %d is a protected %s window (pass force=true to close it)", win, util.window_role(win)))
   end
   vim.api.nvim_win_close(win, false)
   return "Closed win " .. win

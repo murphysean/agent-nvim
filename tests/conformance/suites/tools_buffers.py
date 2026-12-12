@@ -16,7 +16,7 @@ WORKSPACE = os.environ.get("AGENT_NVIM_CONFORMANCE_WORKSPACE") or os.getcwd()
 
 
 def lua(client, code, id=500):
-    status, _, body = client.tool("lua_exec", {"code": code}, id=id)
+    status, _, body = client.tool("lua_exec", {"code": code, "context": "current"}, id=id)
     assert status == 200, (status, body)
     res = result_of(body)
     assert not res.get("isError"), body

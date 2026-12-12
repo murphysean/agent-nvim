@@ -1,10 +1,71 @@
 local registry = require("agent-nvim.mcp.registry")
+local buffer_io = require("agent-nvim.buffer_io")
 local util = require("agent-nvim.util")
 local format = require("agent-nvim.tools.format")
 
 local function code_execution_allowed()
   local config = require("agent-nvim").config
   return config.allow_code_execution ~= false
+end
+
+local function resolve_optional_buf(args)
+  if args.buffer then
+    if not vim.api.nvim_buf_is_valid(args.buffer) then
+      error("Invalid buffer: " .. tostring(args.buffer))
+    end
+    return args.buffer
+  end
+  if args.path then
+    local filepath, err = buffer_io.resolve_path(args.path)
+    if not filepath then
+      error(err)
+    end
+    local bufnr, buf_err = buffer_io.ensure_buffer(filepath, { display_path = args.path })
+    if not bufnr then
+      error(buf_err)
+    end
+    return bufnr
+  end
+  return util.code_buf()
+end
+
+--- Run `fn()` inside the target code window (default `context = "code"`) or
+--- current window (`context = "current"`), without stealing focus from a
+--- terminal/chat window.
+local function run_in_context(args, fn, needs_window)
+  if args.context == "current" and not args.path and not args.buffer then
+    return fn()
+  end
+
+  local target_buf = resolve_optional_buf(args)
+  local code_win = util.find_code_window(target_buf)
+  if not code_win and needs_window then
+    code_win = util.ensure_code_window(target_buf, { focus = false })
+  end
+
+  if code_win and vim.api.nvim_win_is_valid(code_win) then
+    local ret
+    vim.api.nvim_win_call(code_win, function()
+      if (args.path or args.buffer) and vim.api.nvim_win_get_buf(code_win) ~= target_buf then
+        vim.api.nvim_buf_call(target_buf, function()
+          ret = { fn() }
+        end)
+      else
+        ret = { fn() }
+      end
+    end)
+    return unpack(ret, 1, 2)
+  end
+
+  if target_buf and vim.api.nvim_buf_is_valid(target_buf) then
+    local ret
+    vim.api.nvim_buf_call(target_buf, function()
+      ret = { fn() }
+    end)
+    return unpack(ret, 1, 2)
+  end
+
+  return fn()
 end
 
 registry.register("nvim_exec", {
@@ -15,13 +76,26 @@ registry.register("nvim_exec", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Execute a Neovim Ex command and return condensed output (capped at `exec_max_lines` unless max_lines or verbose=true). WARNING: executes arbitrary code. Disable with allow_code_execution = false.",
+  description = "Execute a Neovim Ex command in the active code window by default (pass context='current' to run in the focused window). Returns condensed output. WARNING: executes arbitrary code. Disable with allow_code_execution = false.",
   inputSchema = {
     type = "object",
     properties = {
       command = {
         type = "string",
         description = "The Ex command to execute (without the leading ':')",
+      },
+      context = {
+        type = "string",
+        enum = { "code", "current" },
+        description = "Window context: 'code' (default, active code window) or 'current' (currently focused window).",
+      },
+      path = {
+        type = "string",
+        description = "Optional file path whose buffer/window should be targeted.",
+      },
+      buffer = {
+        type = "integer",
+        description = "Optional buffer number to target.",
       },
       max_lines = {
         type = "integer",
@@ -38,7 +112,9 @@ registry.register("nvim_exec", {
   if not code_execution_allowed() then
     error("Code execution is disabled (allow_code_execution = false)")
   end
-  local output = vim.api.nvim_exec2(args.command, { output = true })
+  local output = run_in_context(args, function()
+    return vim.api.nvim_exec2(args.command, { output = true })
+  end, true)
   local raw = output.output or ""
   if raw == "" then
     return "OK"
@@ -57,13 +133,26 @@ registry.register("nvim_eval", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Evaluate a Vimscript expression and return condensed result. WARNING: can execute arbitrary code. Disable with allow_code_execution = false.",
+  description = "Evaluate a Vimscript expression in the active code window/buffer by default (pass context='current' for the focused window). WARNING: can execute arbitrary code. Disable with allow_code_execution = false.",
   inputSchema = {
     type = "object",
     properties = {
       expr = {
         type = "string",
         description = "Vimscript expression to evaluate",
+      },
+      context = {
+        type = "string",
+        enum = { "code", "current" },
+        description = "Window context: 'code' (default) or 'current'.",
+      },
+      path = {
+        type = "string",
+        description = "Optional file path to evaluate against.",
+      },
+      buffer = {
+        type = "integer",
+        description = "Optional buffer number to evaluate against.",
       },
       verbose = {
         type = "boolean",
@@ -76,7 +165,9 @@ registry.register("nvim_eval", {
   if not code_execution_allowed() then
     error("Code execution is disabled (allow_code_execution = false)")
   end
-  local result = vim.fn.eval(args.expr)
+  local result = run_in_context(args, function()
+    return vim.fn.eval(args.expr)
+  end, false)
   local text = type(result) == "string" and result or vim.json.encode(result)
   return format.truncate_output(text, { verbose = args.verbose == true })
 end)
@@ -89,13 +180,26 @@ registry.register("lua_exec", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Execute Lua code in the Neovim runtime. Assign to `result` to return a value (condensed unless verbose=true). WARNING: unsandboxed code execution. Disable with allow_code_execution = false.",
+  description = "Execute Lua code in the Neovim runtime (runs in the active code window by default; pass context='current' for the focused window). Assign to `result` to return a value. WARNING: unsandboxed code execution.",
   inputSchema = {
     type = "object",
     properties = {
       code = {
         type = "string",
         description = "Lua code to execute",
+      },
+      context = {
+        type = "string",
+        enum = { "code", "current" },
+        description = "Window context: 'code' (default) or 'current'.",
+      },
+      path = {
+        type = "string",
+        description = "Optional file path to run against.",
+      },
+      buffer = {
+        type = "integer",
+        description = "Optional buffer number to run against.",
       },
       verbose = {
         type = "boolean",
@@ -112,7 +216,9 @@ registry.register("lua_exec", {
   if not chunk then
     error("Lua syntax error: " .. (err or "unknown"))
   end
-  local ok, result = pcall(chunk)
+  local ok, result = run_in_context(args, function()
+    return pcall(chunk)
+  end, false)
   if not ok then
     error("Lua runtime error: " .. tostring(result))
   end
@@ -261,7 +367,7 @@ registry.register("option_get", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get the value of a Neovim option",
+  description = "Get the value of a Neovim option (defaults to active code buffer; pass path/buffer to target a specific buffer)",
   inputSchema = {
     type = "object",
     properties = {
@@ -272,7 +378,15 @@ registry.register("option_get", {
       scope = {
         type = "string",
         enum = { "global", "local" },
-        description = "Option scope. Default: effective value on active code buffer.",
+        description = "Option scope. Default: effective value on target buffer.",
+      },
+      path = {
+        type = "string",
+        description = "Optional file path whose buffer option should be read.",
+      },
+      buffer = {
+        type = "integer",
+        description = "Optional buffer number whose option should be read.",
       },
     },
     required = { "name" },
@@ -282,7 +396,7 @@ registry.register("option_get", {
   if args.scope == "global" then
     opts.scope = "global"
   else
-    opts.buf = util.code_buf()
+    opts.buf = resolve_optional_buf(args)
   end
 
   local ok, value = pcall(vim.api.nvim_get_option_value, args.name, opts)
@@ -300,7 +414,7 @@ registry.register("option_set", {
     idempotentHint = true,
     openWorldHint = false,
   },
-  description = "Set a Neovim option value",
+  description = "Set a Neovim option value (defaults to active code buffer; pass path/buffer to target a specific buffer)",
   inputSchema = {
     type = "object",
     properties = {
@@ -314,7 +428,15 @@ registry.register("option_set", {
       scope = {
         type = "string",
         enum = { "global", "local" },
-        description = "Option scope. Default: local to active code buffer.",
+        description = "Option scope. Default: local to target buffer.",
+      },
+      path = {
+        type = "string",
+        description = "Optional file path to target.",
+      },
+      buffer = {
+        type = "integer",
+        description = "Optional buffer number to target.",
       },
     },
     required = { "name", "value" },
@@ -324,7 +446,7 @@ registry.register("option_set", {
   if args.scope == "global" then
     opts.scope = "global"
   else
-    opts.buf = util.code_buf()
+    opts.buf = resolve_optional_buf(args)
   end
 
   vim.api.nvim_set_option_value(args.name, args.value, opts)

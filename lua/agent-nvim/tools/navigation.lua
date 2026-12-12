@@ -9,13 +9,34 @@ registry.register("cursor_get", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get the current cursor position (file:line:column) in the active code buffer",
+  description = "Get the current cursor position (file:line:column) in the active code buffer (or specified path/buffer)",
   inputSchema = {
     type = "object",
-    properties = vim.empty_dict(),
+    properties = {
+      path = {
+        type = "string",
+        description = "Optional file path to query cursor position for.",
+      },
+      buffer = {
+        type = "integer",
+        description = "Optional buffer number to query cursor position for.",
+      },
+    },
   },
-}, function(_)
-  local buf, line, col = util.code_cursor()
+}, function(args)
+  local target_buf = args and args.buffer or nil
+  if not target_buf and args and args.path then
+    local filepath, err = buffer_io.resolve_path(args.path)
+    if not filepath then
+      error(err)
+    end
+    local ensured, buf_err = buffer_io.ensure_buffer(filepath, { display_path = args.path })
+    if not ensured then
+      error(buf_err)
+    end
+    target_buf = ensured
+  end
+  local buf, line, col = util.code_cursor(target_buf)
   local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf))
   return string.format("%s:%d:%d (buf #%d)", rel, line, col + 1, buf)
 end)

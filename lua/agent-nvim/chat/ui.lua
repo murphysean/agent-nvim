@@ -1417,9 +1417,13 @@ function M.sync_window_chrome(win)
   local buf = vim.api.nvim_win_get_buf(win)
   if vim.bo[buf].filetype == "acpchat" then
     local chat = sessions.get(vim.b[buf].acp_chat_id) or sessions.active()
+    util.set_window_role(win, "chat")
     pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(), { win = win })
     M._apply_conceal(win, chat)
   else
+    if util.window_role(win) == "chat" then
+      util.set_window_role(win, nil)
+    end
     local cur_wb = vim.wo[win].winbar or ""
     if cur_wb:find("acp%-chat") then
       pcall(vim.api.nvim_set_option_value, "winbar", "", { win = win })
@@ -1444,9 +1448,10 @@ function M.show(opts)
   if existing_win ~= -1 and vim.api.nvim_win_is_valid(existing_win) then
     main_win = existing_win
   else
-    main_win = util.ensure_code_window(active.buf, { focus = false })
+    main_win = util.ensure_code_window(active.buf, { focus = false, allow_chat_window = true })
     vim.api.nvim_win_set_buf(main_win, active.buf)
   end
+  util.set_window_role(main_win, "chat")
   sessions.set_window(main_win)
   M.sync_window_chrome(main_win)
 
@@ -1471,6 +1476,7 @@ function M.hide()
     if vim.bo[cur_buf].filetype == "acpchat" then
       local fallback = util.code_buf()
       if fallback and fallback ~= cur_buf and vim.api.nvim_buf_is_valid(fallback) and util.is_code_buf(fallback) then
+        util.set_window_role(win, nil)
         vim.api.nvim_win_set_buf(win, fallback)
         M.sync_window_chrome(win)
         vim.api.nvim_set_current_win(win)

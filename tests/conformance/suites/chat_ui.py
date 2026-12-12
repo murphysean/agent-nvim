@@ -18,7 +18,7 @@ FAKE_AGENT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "lib"
 
 
 def lua(client, code, id=800):
-    status, _, body = client.tool("lua_exec", {"code": code, "verbose": True}, id=id)
+    status, _, body = client.tool("lua_exec", {"code": code, "verbose": True, "context": "current"}, id=id)
     assert status == 200, (status, body)
     res = result_of(body)
     assert not res.get("isError"), body
@@ -342,6 +342,60 @@ def run(client, check):
     check.check("mid-wrap cursor edit ('MID') and tail ('END_MARK') both intact", wrap_check["has_mid_and_end"] is True, wrap_check)
     check.check("3-line Ctrl-J multiline draft renders all 3 lines with 1 prompt", wrap_check["has_all_three"] is True and wrap_check["ml_prompts"] == 1, wrap_check)
     check.check("clearing multi-line draft erases all wrapped/continuation rows cleanly", wrap_check["cleared_nonblank"] == 1, wrap_check)
+
+    check.section("6. regression: file/terminal/exec tools never clobber chat or composer windows")
+    # Ensure chat + composer are the ONLY windows in this tab, focused on composer.
+    prot_before = json.loads(
+        lua(
+            client,
+            """
+            local c = require('agent-nvim.chat.sessions').active()
+            local input = require('agent-nvim.chat.input')
+            local chat_win = vim.fn.bufwinid(c.buf)
+            local term_win = input.window()
+            -- Close any extra windows except chat_win and term_win
+            for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+              if w ~= chat_win and w ~= term_win then
+                pcall(vim.api.nvim_win_close, w, true)
+              end
+            end
+            vim.api.nvim_set_current_win(term_win)
+            result = { chat_win = chat_win, chat_buf = c.buf, term_win = term_win, term_buf = input.buffer() }
+            """,
+        )
+    )
+
+    # Now invoke buffer_open, terminal_open, nvim_exec, nvim_eval, option_get, and window_close on chat_win!
+    client.tool("buffer_open", {"file": "src_demo.lua", "line": 15}, id=850)
+    client.tool("terminal_open", {"command": "echo protected_ok"}, id=851)
+    client.tool("nvim_exec", {"command": "setlocal filetype=lua"}, id=852)
+    _, _, eval_name = client.tool("nvim_eval", {"expr": "expand('%:t')"}, id=853)
+    _, _, opt_ft = client.tool("option_get", {"name": "filetype", "path": "src_demo.lua"}, id=854)
+    _, _, close_err = client.tool("window_close", {"winid": prot_before["chat_win"]}, id=855)
+
+    prot_after = json.loads(
+        lua(
+            client,
+            """
+            local cw = %d
+            local tw = %d
+            result = {
+              chat_win_valid = vim.api.nvim_win_is_valid(cw),
+              chat_win_buf = vim.api.nvim_win_is_valid(cw) and vim.api.nvim_win_get_buf(cw) or -1,
+              term_win_valid = vim.api.nvim_win_is_valid(tw),
+              term_win_buf = vim.api.nvim_win_is_valid(tw) and vim.api.nvim_win_get_buf(tw) or -1,
+              cur_win = vim.api.nvim_get_current_win(),
+            }
+            """
+            % (prot_before["chat_win"], prot_before["term_win"]),
+        )
+    )
+    check.check("chat transcript window stayed intact with chat buffer", prot_after["chat_win_valid"] and prot_after["chat_win_buf"] == prot_before["chat_buf"], prot_after)
+    check.check("composer terminal window stayed intact with composer buffer", prot_after["term_win_valid"] and prot_after["term_win_buf"] == prot_before["term_buf"], prot_after)
+    check.check("focus remained in composer terminal window", prot_after["cur_win"] == prot_before["term_win"], prot_after)
+    check.check("nvim_eval defaulted to code buffer (src_demo.lua), not terminal", text_of(eval_name) == "src_demo.lua", text_of(eval_name))
+    check.check("option_get with explicit path returns lua (set via nvim_exec in code win)", "lua" in text_of(opt_ft), text_of(opt_ft))
+    check.check("window_close refused to close protected chat window without force", result_of(close_err).get("isError") is True, close_err)
 
     lua(client, "require('agent-nvim.chat').close()")
 

@@ -781,6 +781,11 @@ local function configure_composer_win(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
   end
+  local cfg = require("agent-nvim").config or {}
+  local height = cfg.chat_input_height or 6
+  require("agent-nvim.util").set_window_role(win, "input")
+  pcall(vim.api.nvim_win_set_height, win, height)
+  pcall(vim.api.nvim_set_option_value, "winfixheight", true, { win = win })
   pcall(vim.api.nvim_set_option_value, "number", false, { win = win })
   pcall(vim.api.nvim_set_option_value, "relativenumber", false, { win = win })
   pcall(vim.api.nvim_set_option_value, "signcolumn", "no", { win = win })
@@ -834,7 +839,7 @@ local function find_existing_bottom_term_win()
     if not cfg.relative or cfg.relative == "" then
       local b = vim.api.nvim_win_get_buf(win)
       local ft = vim.bo[b].filetype or ""
-      if ft == "NvTerm_sp" or ft == "NvTerm_bosp" then
+      if (ft == "NvTerm_sp" or ft == "NvTerm_bosp") and not vim.b[b].agent_nvim_tool_term then
         return win
       end
     end

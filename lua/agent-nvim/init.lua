@@ -45,6 +45,9 @@ M.config = {
     -- List buffers opened automatically when a tool reads/inspects a file that
     -- is not yet in Neovim's buffer list (visible in bufferline / :ls).
     buflisted = true,
+    -- When true and no code window exists in the current tab, open agent file
+    -- views in a dedicated tabpage instead of splitting beside the chat window.
+    dedicated_tab = false,
     -- Default max lines returned by read_file / buffer_get_content when no
     -- explicit end_line is requested.
     read_limit = 100,
