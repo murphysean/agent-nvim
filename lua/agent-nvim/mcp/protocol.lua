@@ -356,6 +356,11 @@ M.CAPABILITIES = {
 --- Result for `server/discover`. Required by 2026-07-28; harmless to answer
 --- for any modern request.
 --- @return table
+local SERVER_INSTRUCTIONS = "Controls a live Neovim instance. All file/search/LSP tools prefer open Neovim buffers "
+  .. "(including unsaved edits) and load unbuffered files into Neovim automatically. "
+  .. "Tool outputs are condensed by default (e.g. read_file caps at 100 lines, search/list/exec outputs are bounded) "
+  .. "to protect context; pass explicit start_line/end_line, limit, max_lines, or verbose=true only when needed."
+
 function M.discover_result()
   return {
     resultType = "complete",
@@ -364,9 +369,7 @@ function M.discover_result()
     _meta = {
       [M.META_SERVER_INFO] = M.SERVER_INFO,
     },
-    instructions = "Controls a running Neovim instance: read and edit buffers, "
-      .. "navigate windows, query LSP diagnostics and quickfix, run commands, "
-      .. "and inspect the project. Resources are addressed under nvim:// and file://.",
+    instructions = SERVER_INSTRUCTIONS,
     ttlMs = 3600000,
     cacheScope = "public",
   }
@@ -600,6 +603,7 @@ function M.handle(msg, tool_registry, ctx)
         protocolVersion = M.negotiate_protocol_version(params.protocolVersion),
         capabilities = M.CAPABILITIES,
         serverInfo = M.SERVER_INFO,
+        instructions = SERVER_INSTRUCTIONS,
       })
     end
 

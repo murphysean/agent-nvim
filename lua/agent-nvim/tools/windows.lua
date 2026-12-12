@@ -8,33 +8,45 @@ registry.register("window_list", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "List all windows in the current tab with their buffer info and cursor positions",
+  description = "List windows in the current tab in condensed 1-line format (`win ID: buf #N path:L:C (WxH)`).",
   inputSchema = {
     type = "object",
     properties = vim.empty_dict(),
   },
 }, function(_)
   local wins = vim.api.nvim_tabpage_list_wins(0)
-  local result = {}
+  local cur_win = vim.api.nvim_get_current_win()
+  local lines = {}
 
   for _, win in ipairs(wins) do
     local buf = vim.api.nvim_win_get_buf(win)
     local cursor = vim.api.nvim_win_get_cursor(win)
     local width = vim.api.nvim_win_get_width(win)
     local height = vim.api.nvim_win_get_height(win)
+    local name = vim.api.nvim_buf_get_name(buf)
+    local rel = name ~= "" and buffer_io.rel_path(name) or "[No Name]"
+    local bt = vim.bo[buf].buftype
+    local role = bt ~= "" and (" [" .. bt .. "]") or ""
+    local mark = win == cur_win and "*" or ""
 
-    table.insert(result, {
-      winid = win,
-      bufnr = buf,
-      file = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf)),
-      cursor_line = cursor[1],
-      cursor_col = cursor[2],
-      width = width,
-      height = height,
-    })
+    table.insert(
+      lines,
+      string.format(
+        "win %d%s: buf #%d %s:%d:%d (%dx%d)%s",
+        win,
+        mark,
+        buf,
+        rel,
+        cursor[1],
+        cursor[2] + 1,
+        width,
+        height,
+        role
+      )
+    )
   end
 
-  return vim.json.encode(result)
+  return table.concat(lines, "\n")
 end)
 
 registry.register("window_split", {
@@ -45,7 +57,7 @@ registry.register("window_split", {
     idempotentHint = false,
     openWorldHint = false,
   },
-  description = "Split the current window horizontally or vertically, optionally opening a file",
+  description = "Split the code window horizontally or vertically, optionally opening a file",
   inputSchema = {
     type = "object",
     properties = {
@@ -81,10 +93,8 @@ registry.register("window_split", {
     vim.api.nvim_set_current_win(prev_win)
   end
 
-  return vim.json.encode({
-    winid = new_win,
-    bufnr = vim.api.nvim_win_get_buf(new_win),
-  })
+  local buf = vim.api.nvim_win_get_buf(new_win)
+  return string.format("Opened %s split win %d (buf #%d)", direction, new_win, buf)
 end)
 
 registry.register("window_close", {
@@ -95,13 +105,13 @@ registry.register("window_close", {
     idempotentHint = true,
     openWorldHint = false,
   },
-  description = "Close a window by ID",
+  description = "Close a window by ID (defaults to active code window)",
   inputSchema = {
     type = "object",
     properties = {
       winid = {
         type = "integer",
-        description = "Window ID to close. Default: current window.",
+        description = "Window ID to close. Default: active code window.",
       },
     },
   },
@@ -111,7 +121,7 @@ registry.register("window_close", {
     error("Target window not found")
   end
   vim.api.nvim_win_close(win, false)
-  return "Window closed"
+  return "Closed win " .. win
 end)
 
 registry.register("tab_list", {
@@ -120,7 +130,7 @@ registry.register("tab_list", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "List all tab pages with their window count and current buffer",
+  description = "List tab pages in condensed 1-line format",
   inputSchema = {
     type = "object",
     properties = vim.empty_dict(),
@@ -128,20 +138,17 @@ registry.register("tab_list", {
 }, function(_)
   local tabs = vim.api.nvim_list_tabpages()
   local current_tab = vim.api.nvim_get_current_tabpage()
-  local result = {}
+  local lines = {}
 
-  for _, tab in ipairs(tabs) do
+  for i, tab in ipairs(tabs) do
     local wins = vim.api.nvim_tabpage_list_wins(tab)
     local win = vim.api.nvim_tabpage_get_win(tab)
     local buf = vim.api.nvim_win_get_buf(win)
+    local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf))
+    local mark = tab == current_tab and "*" or ""
 
-    table.insert(result, {
-      tabnr = tab,
-      is_current = tab == current_tab,
-      window_count = #wins,
-      current_file = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf)),
-    })
+    table.insert(lines, string.format("tab %d%s (id=%d): %d win(s), %s", i, mark, tab, #wins, rel))
   end
 
-  return vim.json.encode(result)
+  return table.concat(lines, "\n")
 end)

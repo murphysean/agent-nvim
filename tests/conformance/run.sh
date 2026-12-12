@@ -6,7 +6,7 @@
 # touches your running Neovim.
 #
 # usage: run.sh [--keep] [suite ...]
-#   suites: eras subscriptions shutdown mrtr tools_buffers  (default: all of them)
+#   suites: eras subscriptions shutdown mrtr tools_buffers tools_condensed (default: all)
 #   --keep  leave the per-suite logs and ready files behind
 set -uo pipefail
 
@@ -21,7 +21,7 @@ fi
 if [ $# -gt 0 ]; then
   SUITES=("$@")
 else
-  SUITES=(eras subscriptions shutdown mrtr tools_buffers)
+  SUITES=(eras subscriptions shutdown mrtr tools_buffers tools_condensed)
 fi
 
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agent-nvim-conformance.XXXXXX")
@@ -164,6 +164,13 @@ suite_tools_buffers() {
   stop_nvim
 }
 
+suite_tools_condensed() {
+  boot tools-condensed "$MODERN" || return 1
+  run_suite tools_condensed "$URL"
+  record "tools_condensed" $?
+  stop_nvim
+}
+
 for suite in "${SUITES[@]}"; do
   case $suite in
     eras) suite_eras ;;
@@ -171,8 +178,9 @@ for suite in "${SUITES[@]}"; do
     shutdown) suite_shutdown ;;
     mrtr) suite_mrtr ;;
     tools_buffers) suite_tools_buffers ;;
+    tools_condensed) suite_tools_condensed ;;
     *)
-      echo "unknown suite: $suite (eras|subscriptions|shutdown|mrtr|tools_buffers)"
+      echo "unknown suite: $suite (eras|subscriptions|shutdown|mrtr|tools_buffers|tools_condensed)"
       STATUS=1
       ;;
   esac

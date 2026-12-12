@@ -1,6 +1,7 @@
 local registry = require("agent-nvim.mcp.registry")
 local buffer_io = require("agent-nvim.buffer_io")
 local util = require("agent-nvim.util")
+local format = require("agent-nvim.tools.format")
 
 local function resolve_target_buffer(args, opts)
   opts = opts or {}
@@ -45,7 +46,7 @@ registry.register("buffer_list", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "List all open buffers with their file paths, modified status, and buffer numbers",
+  description = "List open buffers in condensed 1-line format (`#id [+] path (NL)`).",
   inputSchema = {
     type = "object",
     properties = {
@@ -53,34 +54,58 @@ registry.register("buffer_list", {
         type = "boolean",
         description = "Only show listed (visible) buffers. Default true.",
       },
+      verbose = {
+        type = "boolean",
+        description = "Include filetype, buftype, and loaded flags. Default false.",
+      },
     },
   },
 }, function(args)
   local listed_only = args.listed_only ~= false
+  local verbose = args.verbose == true
   local buffers = vim.api.nvim_list_bufs()
-  local result = {}
+  local active_code = util.code_buf()
+  local lines = {}
 
   for _, buf in ipairs(buffers) do
     if vim.api.nvim_buf_is_valid(buf) then
-      local listed = vim.api.nvim_get_option_value("buflisted", { buf = buf })
+      local listed = vim.bo[buf].buflisted
       if not listed_only or listed then
         local name = vim.api.nvim_buf_get_name(buf)
-        local modified = vim.api.nvim_get_option_value("modified", { buf = buf })
+        local rel = name ~= "" and buffer_io.rel_path(name) or "[No Name]"
+        local modified = vim.bo[buf].modified
         local loaded = vim.api.nvim_buf_is_loaded(buf)
         local line_count = loaded and vim.api.nvim_buf_line_count(buf) or 0
+        local cur_mark = (buf == active_code) and "*" or ""
+        local mod_mark = modified and " [+]" or ""
+        local load_str = loaded and string.format("(%dL)", line_count) or "(unloaded)"
 
-        table.insert(result, {
-          bufnr = buf,
-          name = name ~= "" and buffer_io.rel_path(name) or "[No Name]",
-          modified = modified,
-          loaded = loaded,
-          line_count = line_count,
-        })
+        if verbose then
+          table.insert(
+            lines,
+            string.format(
+              "#%d%s%s %s %s ft=%s bt=%s listed=%s",
+              buf,
+              cur_mark,
+              mod_mark,
+              rel,
+              load_str,
+              vim.bo[buf].filetype,
+              vim.bo[buf].buftype,
+              tostring(listed)
+            )
+          )
+        else
+          table.insert(lines, string.format("#%d%s%s %s %s", buf, cur_mark, mod_mark, rel, load_str))
+        end
       end
     end
   end
 
-  return vim.json.encode(result)
+  if #lines == 0 then
+    return "No open buffers"
+  end
+  return table.concat(lines, "\n")
 end)
 
 registry.register("buffer_get_content", {
@@ -89,8 +114,8 @@ registry.register("buffer_get_content", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get the content of a buffer with line numbers. Defaults to the active code buffer. "
-    .. "Opens the file into a buffer if `file` is passed and not yet open.",
+  description = "Get the content of a buffer with line numbers (defaults to active code buffer). "
+    .. "Condensed by default (`read_limit` lines); pass `start_line`/`end_line`, `limit`, or `verbose=true` for larger ranges.",
   inputSchema = {
     type = "object",
     properties = {
@@ -104,30 +129,26 @@ registry.register("buffer_get_content", {
       },
       start_line = {
         type = "integer",
-        description = "Start line (1-indexed, inclusive). Default: 1 (beginning of file).",
+        description = "Start line (1-indexed, inclusive). Default: 1.",
       },
       end_line = {
         type = "integer",
-        description = "End line (1-indexed, inclusive). Default: end of file.",
+        description = "End line (1-indexed, inclusive). Overrides default read_limit when specified.",
+      },
+      limit = {
+        type = "integer",
+        description = "Max lines to read starting at start_line. Default: config.tools.read_limit (100).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return entire remaining buffer without line-count or line-length caps.",
       },
     },
   },
 }, function(args)
   local bufnr = resolve_target_buffer(args)
-  local total_lines = vim.api.nvim_buf_line_count(bufnr)
-  local start_idx = math.max(0, (args.start_line or 1) - 1)
-  local end_idx = args.end_line or total_lines
-  local lines = vim.api.nvim_buf_get_lines(bufnr, start_idx, end_idx, false)
-
-  local numbered = {}
-  for i, line in ipairs(lines) do
-    local line_num = start_idx + i
-    table.insert(numbered, string.format("%4d\t%s", line_num, line))
-  end
-
   local name = vim.api.nvim_buf_get_name(bufnr)
-  local header = string.format("File: %s (%d lines total)", buffer_io.rel_path(name), total_lines)
-  return header .. "\n" .. table.concat(numbered, "\n")
+  return format.format_buffer_read(bufnr, buffer_io.rel_path(name), args)
 end)
 
 registry.register("buffer_open", {
@@ -160,22 +181,24 @@ registry.register("buffer_open", {
 }, function(args)
   local win = util.ensure_code_window(nil, { focus = false })
   local bufnr
+  local lnum = 1
+  local col = 1
   vim.api.nvim_win_call(win, function()
     vim.api.nvim_cmd({ cmd = "edit", args = { args.file } }, {})
     bufnr = vim.api.nvim_get_current_buf()
     if args.line then
       local total = math.max(1, vim.api.nvim_buf_line_count(bufnr))
-      local lnum = math.max(1, math.min(args.line, total))
-      local col = math.max(0, (args.column or 1) - 1)
-      pcall(vim.api.nvim_win_set_cursor, win, { lnum, col })
+      lnum = math.max(1, math.min(args.line, total))
+      col = math.max(1, args.column or 1)
+      pcall(vim.api.nvim_win_set_cursor, win, { lnum, col - 1 })
+    else
+      local cur = vim.api.nvim_win_get_cursor(win)
+      lnum, col = cur[1], cur[2] + 1
     end
   end)
 
-  return vim.json.encode({
-    bufnr = bufnr,
-    file = vim.api.nvim_buf_get_name(bufnr),
-    line_count = vim.api.nvim_buf_line_count(bufnr),
-  })
+  local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(bufnr))
+  return string.format("Opened #%d %s:%d:%d (%dL)", bufnr, rel, lnum, col, vim.api.nvim_buf_line_count(bufnr))
 end)
 
 registry.register("buffer_close", {
@@ -217,7 +240,7 @@ registry.register("buffer_close", {
 
   local cmd = args.force and "bdelete!" or "bdelete"
   vim.cmd(cmd .. " " .. bufnr)
-  return "Buffer " .. bufnr .. " closed"
+  return "Closed buffer #" .. bufnr
 end)
 
 registry.register("buffer_edit", {
@@ -260,11 +283,14 @@ registry.register("buffer_edit", {
   end
 
   local new_line_count = buffer_io.apply_plan(bufnr, plan)
-  local result_msg = string.format("Edit applied at line %d", plan.start_line)
-  if plan.line_delta ~= 0 then
-    result_msg = result_msg .. string.format(" (%+d lines)", plan.line_delta)
-  end
-  result_msg = result_msg .. string.format(". Buffer now has %d lines.", new_line_count)
-
-  return result_msg
+  local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(bufnr))
+  local delta = plan.line_delta ~= 0 and string.format(" (%+dL)", plan.line_delta) or ""
+  return string.format(
+    "Edited buffer #%d (%s) at L%d%s (%dL total, unsaved)",
+    bufnr,
+    rel,
+    plan.start_line,
+    delta,
+    new_line_count
+  )
 end)

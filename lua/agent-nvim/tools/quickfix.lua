@@ -1,6 +1,7 @@
 local registry = require("agent-nvim.mcp.registry")
 local buffer_io = require("agent-nvim.buffer_io")
 local util = require("agent-nvim.util")
+local format = require("agent-nvim.tools.format")
 
 registry.register("quickfix_set", {
   annotations = {
@@ -66,7 +67,7 @@ registry.register("quickfix_set", {
     end
   end
 
-  return string.format("Quickfix list set with %d items", #qf_items)
+  return string.format("Quickfix list set (%d items)", #qf_items)
 end)
 
 registry.register("quickfix_get", {
@@ -75,33 +76,53 @@ registry.register("quickfix_get", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get the current quickfix list contents",
+  description = "Get quickfix list entries in condensed `path:line:col: text` form, capped at `search_limit` by default.",
   inputSchema = {
     type = "object",
-    properties = vim.empty_dict(),
+    properties = {
+      offset = {
+        type = "integer",
+        description = "1-indexed start entry offset. Default: 1.",
+      },
+      limit = {
+        type = "integer",
+        description = "Maximum entries to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return all entries without clipping text. Default false.",
+      },
+    },
   },
-}, function(_)
+}, function(args)
   local qf = vim.fn.getqflist({ all = true })
-  local items = {}
+  local raw_items = qf.items or {}
+  if #raw_items == 0 then
+    return "Quickfix list is empty"
+  end
 
-  for _, item in ipairs(qf.items or {}) do
+  local verbose = args.verbose == true
+  local start_idx = math.max(1, args.offset or 1)
+  local lines = {}
+
+  for i = start_idx, #raw_items do
+    local item = raw_items[i]
     local file = ""
     if item.bufnr and item.bufnr > 0 and vim.api.nvim_buf_is_valid(item.bufnr) then
       file = buffer_io.rel_path(vim.api.nvim_buf_get_name(item.bufnr))
     end
-    table.insert(items, {
-      file = file,
-      line = item.lnum,
-      column = item.col,
-      text = item.text,
-      type = item.type,
-    })
+    local typ = (item.type and item.type ~= "") and ("[" .. item.type .. "] ") or ""
+    local body = verbose and (item.text or "") or format.clip_line(vim.trim(item.text or ""), nil, false)
+    table.insert(lines, string.format("%d. %s:%d:%d: %s%s", i, file, item.lnum or 0, item.col or 1, typ, body))
   end
 
-  return vim.json.encode({
-    title = qf.title or "",
-    items = items,
-    size = #items,
+  local header = string.format('Quickfix "%s" (%d items):', qf.title or "", #raw_items)
+  return format.join_capped(lines, {
+    header = header,
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    hint = "pass offset/limit or verbose=true",
   })
 end)
 
@@ -113,7 +134,7 @@ registry.register("loclist_set", {
     idempotentHint = true,
     openWorldHint = false,
   },
-  description = "Set the location list for the current window",
+  description = "Set the location list for the active code window",
   inputSchema = {
     type = "object",
     properties = {
@@ -174,5 +195,5 @@ registry.register("loclist_set", {
     end
   end
 
-  return string.format("Location list set with %d items", #loc_items)
+  return string.format("Location list set (%d items)", #loc_items)
 end)

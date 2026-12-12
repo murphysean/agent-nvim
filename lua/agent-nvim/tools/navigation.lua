@@ -1,6 +1,7 @@
 local registry = require("agent-nvim.mcp.registry")
 local buffer_io = require("agent-nvim.buffer_io")
 local util = require("agent-nvim.util")
+local format = require("agent-nvim.tools.format")
 
 registry.register("cursor_get", {
   annotations = {
@@ -8,19 +9,15 @@ registry.register("cursor_get", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get the current cursor position (line, column) in the active code buffer",
+  description = "Get the current cursor position (file:line:column) in the active code buffer",
   inputSchema = {
     type = "object",
     properties = vim.empty_dict(),
   },
 }, function(_)
   local buf, line, col = util.code_cursor()
-  return vim.json.encode({
-    file = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf)),
-    bufnr = buf,
-    line = line,
-    column = col + 1,
-  })
+  local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(buf))
+  return string.format("%s:%d:%d (buf #%d)", rel, line, col + 1, buf)
 end)
 
 registry.register("cursor_set", {
@@ -70,7 +67,8 @@ registry.register("cursor_set", {
   bufnr = bufnr or util.code_buf()
   local col = math.max(0, (args.column or 1) - 1)
   util.show_buffer_in_code_window(bufnr, args.line, col, { focus = false })
-  return "Cursor moved to line " .. args.line .. ", column " .. (args.column or 1)
+  local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(bufnr))
+  return string.format("Cursor -> %s:%d:%d", rel, args.line, args.column or 1)
 end)
 
 registry.register("search", {
@@ -80,7 +78,7 @@ registry.register("search", {
     openWorldHint = false,
   },
   description = "Search for text in the active code buffer (or specified buffer/file) and return matching lines. "
-    .. "Defaults to literal (exact) string matching. Set regex=true for vim regex patterns.",
+    .. "Condensed and capped at `search_limit` by default.",
   inputSchema = {
     type = "object",
     properties = {
@@ -103,6 +101,14 @@ registry.register("search", {
       file = {
         type = "string",
         description = "File path to search (loads into buffer if not open).",
+      },
+      limit = {
+        type = "integer",
+        description = "Maximum matches to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return all matches without line-length clipping. Default: false.",
       },
     },
     required = { "pattern" },
@@ -134,18 +140,23 @@ registry.register("search", {
     pattern = "\\c" .. pattern
   end
 
+  local verbose = args.verbose == true
   local matches = {}
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   for i, line in ipairs(lines) do
     if vim.fn.match(line, pattern) >= 0 then
-      table.insert(matches, {
-        line = i,
-        text = line,
-      })
+      local body = verbose and line or format.clip_line(vim.trim(line), nil, false)
+      table.insert(matches, string.format("%d: %s", i, body))
     end
   end
 
-  return vim.json.encode(matches)
+  return format.join_capped(matches, {
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    empty = "No matches",
+    hint = "narrow pattern or pass limit/verbose=true",
+  })
 end)
 
 registry.register("mark_set", {
@@ -184,7 +195,7 @@ registry.register("mark_set", {
   local line = args.line or cur_line
   local col = args.column or 0
   vim.api.nvim_buf_set_mark(bufnr, args.mark, line, col, {})
-  return string.format("Mark '%s' set at line %d, col %d", args.mark, line, col)
+  return string.format("Mark '%s' -> L%d:%d", args.mark, line, col)
 end)
 
 registry.register("mark_get", {
@@ -193,7 +204,7 @@ registry.register("mark_get", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get all marks and their positions in the active code buffer",
+  description = "Get set marks and their positions in the active code buffer",
   inputSchema = {
     type = "object",
     properties = {
@@ -205,20 +216,19 @@ registry.register("mark_get", {
   },
 }, function(args)
   local bufnr = args.buffer or util.code_buf()
-  local marks = {}
+  local lines = {}
   local all_marks = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
   for i = 1, #all_marks do
     local mark = all_marks:sub(i, i)
     local pos = vim.api.nvim_buf_get_mark(bufnr, mark)
     if pos[1] > 0 then
-      table.insert(marks, {
-        mark = mark,
-        line = pos[1],
-        column = pos[2],
-      })
+      table.insert(lines, string.format("%s -> L%d:%d", mark, pos[1], pos[2]))
     end
   end
 
-  return vim.json.encode(marks)
+  if #lines == 0 then
+    return "No marks set"
+  end
+  return table.concat(lines, "\n")
 end)

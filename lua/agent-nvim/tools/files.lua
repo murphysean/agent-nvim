@@ -1,6 +1,7 @@
 local registry = require("agent-nvim.mcp.registry")
 local buffer_io = require("agent-nvim.buffer_io")
 local util = require("agent-nvim.util")
+local format = require("agent-nvim.tools.format")
 
 registry.register("read_file", {
   annotations = {
@@ -9,8 +10,7 @@ registry.register("read_file", {
     openWorldHint = false,
   },
   description = "Read a file from its open Neovim buffer (including unsaved edits) or load it into a buffer from disk. "
-    .. "Paths are relative to the workspace root. "
-    .. "Use start_line/end_line to read a specific range of a large file.",
+    .. "Condensed by default (first `read_limit` lines); pass `start_line`/`end_line`, `limit`, or `verbose=true` to read larger ranges.",
   inputSchema = {
     type = "object",
     properties = {
@@ -24,7 +24,15 @@ registry.register("read_file", {
       },
       end_line = {
         type = "integer",
-        description = "End line (1-indexed, inclusive). Default: end of file.",
+        description = "End line (1-indexed, inclusive). Overrides default read_limit when specified.",
+      },
+      limit = {
+        type = "integer",
+        description = "Max lines to read starting at start_line. Default: config.tools.read_limit (100).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "When true, return the entire remaining file without line-count or line-length caps.",
       },
     },
     required = { "path" },
@@ -40,21 +48,7 @@ registry.register("read_file", {
     error(buf_err)
   end
 
-  local total_lines = vim.api.nvim_buf_line_count(bufnr)
-  local start_idx = math.max(0, (args.start_line or 1) - 1)
-  local end_idx = args.end_line or total_lines
-  local lines = vim.api.nvim_buf_get_lines(bufnr, start_idx, end_idx, false)
-
-  local numbered = {}
-  for i, line in ipairs(lines) do
-    local line_num = start_idx + i
-    table.insert(numbered, string.format("%4d\t%s", line_num, line))
-  end
-
-  local rel = buffer_io.rel_path(filepath)
-  local mod = vim.bo[bufnr].modified and ", modified" or ""
-  local header = string.format("File: %s (%d lines total%s)", rel, total_lines, mod)
-  return header .. "\n" .. table.concat(numbered, "\n")
+  return format.format_buffer_read(bufnr, buffer_io.rel_path(filepath), args)
 end)
 
 registry.register("edit_file", {
@@ -153,8 +147,6 @@ registry.register("edit_file", {
   end
 
   if review.review_via_client(ctx) then
-    -- Client renders the approval prompt; show the target line in the code
-    -- window without yanking focus away from a terminal composer.
     util.show_buffer_in_code_window(bufnr, plan.start_line, 0, { focus = false })
     vim.notify("MCP: edit awaiting client approval — " .. rel_path, vim.log.levels.INFO)
     require("agent-nvim.mcp.mrtr").request(ctx, {
@@ -165,7 +157,6 @@ registry.register("edit_file", {
     return
   end
 
-  -- Local in-buffer diff review requires focus on the buffer for [a]/[r] keymaps.
   util.show_buffer_in_code_window(bufnr, plan.start_line, 0, { focus = true })
   vim.cmd("normal! zz")
 
@@ -336,9 +327,8 @@ registry.register("run", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Execute a shell command and return its output (stdout, stderr, exit code). "
-    .. "The working directory is the workspace root. "
-    .. "Use for builds, tests, git, file operations, etc.",
+  description = "Execute a shell command in the workspace root and return exit code + condensed output. "
+    .. "Long output is head/tail truncated by default; pass max_lines or verbose=true for full output.",
   inputSchema = {
     type = "object",
     properties = {
@@ -349,6 +339,14 @@ registry.register("run", {
       timeout = {
         type = "integer",
         description = "Timeout in milliseconds. Default: 30000 (30 seconds).",
+      },
+      max_lines = {
+        type = "integer",
+        description = "Maximum output lines to return. Default: config.tools.exec_max_lines (80).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return full untruncated stdout/stderr. Default: false.",
       },
     },
     required = { "command" },
@@ -366,21 +364,20 @@ registry.register("run", {
 
   local output = {}
   if result.stdout and result.stdout ~= "" then
-    table.insert(output, result.stdout)
+    table.insert(output, (result.stdout:gsub("\n$", "")))
   end
   if result.stderr and result.stderr ~= "" then
-    table.insert(output, "STDERR:\n" .. result.stderr)
+    table.insert(output, "stderr:\n" .. (result.stderr:gsub("\n$", "")))
   end
 
-  local text = table.concat(output, "\n")
-  if text == "" then
-    text = "(no output)"
-  end
-
-  return vim.json.encode({
-    exit_code = result.code,
-    output = text,
+  local raw_text = table.concat(output, "\n")
+  local body = format.truncate_output(raw_text, {
+    max_lines = args.max_lines,
+    verbose = args.verbose == true,
+    empty = "(no output)",
   })
+
+  return string.format("exit %d\n%s", result.code or -1, body)
 end)
 
 registry.register("list_files", {
@@ -389,8 +386,8 @@ registry.register("list_files", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "List files and directories in the workspace. "
-    .. "Returns names, types, and sizes. Paths are relative to workspace root.",
+  description = "List files and directories in the workspace (condensed plain-text paths, directories suffixed with '/'). "
+    .. "Capped by default; pass limit or verbose=true (includes file sizes) for more.",
   inputSchema = {
     type = "object",
     properties = {
@@ -409,6 +406,14 @@ registry.register("list_files", {
       max_depth = {
         type = "integer",
         description = "Max recursion depth. Default: 5.",
+      },
+      limit = {
+        type = "integer",
+        description = "Maximum entries to display. Default: config.tools.list_limit (100).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Include file byte sizes and disable default entry cap. Default: false.",
       },
     },
   },
@@ -431,7 +436,8 @@ registry.register("list_files", {
   local glob = args.glob
   local recursive = args.recursive == true
   local max_depth = args.max_depth or 5
-  local workspace = buffer_io.get_workspace()
+  local verbose = args.verbose == true
+  local uv = vim.uv or vim.loop
 
   local results = {}
 
@@ -440,13 +446,13 @@ registry.register("list_files", {
       return
     end
 
-    local handle = vim.loop.fs_scandir(dir)
+    local handle = uv.fs_scandir(dir)
     if not handle then
       return
     end
 
     while true do
-      local name, ftype = vim.loop.fs_scandir_next(handle)
+      local name, ftype = uv.fs_scandir_next(handle)
       if not name then
         break
       end
@@ -459,22 +465,18 @@ registry.register("list_files", {
           matches = vim.fn.matchstr(name, vim.fn.glob2regpat(glob)) ~= ""
         end
 
-        if matches or (ftype == "directory" and recursive) then
+        if matches then
           local entry = {
             name = buffer_io.rel_path(full_path),
             type = ftype or "file",
           }
-
-          if ftype == "file" then
-            local stat = vim.loop.fs_stat(full_path)
+          if verbose and ftype == "file" then
+            local stat = uv.fs_stat(full_path)
             if stat then
               entry.size = stat.size
             end
           end
-
-          if matches then
-            table.insert(results, entry)
-          end
+          table.insert(results, entry)
         end
 
         if ftype == "directory" and recursive then
@@ -493,10 +495,23 @@ registry.register("list_files", {
     return a.name < b.name
   end)
 
-  return vim.json.encode({
-    workspace = workspace,
-    count = #results,
-    entries = results,
+  local lines = {}
+  for _, e in ipairs(results) do
+    if e.type == "directory" then
+      table.insert(lines, e.name .. "/")
+    elseif verbose and e.size then
+      table.insert(lines, string.format("%s (%dB)", e.name, e.size))
+    else
+      table.insert(lines, e.name)
+    end
+  end
+
+  return format.join_capped(lines, {
+    limit = args.limit,
+    default_limit = format.cfg().list_limit,
+    verbose = verbose,
+    empty = "(empty directory)",
+    hint = "narrow path/glob or pass limit/verbose=true",
   })
 end)
 
@@ -506,8 +521,8 @@ registry.register("search_files", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Search for text across files in the workspace, prioritizing live unsaved changes in open Neovim buffers over disk. "
-    .. "Returns matching file paths, line numbers, and line content.",
+  description = "Search for text across workspace files, prioritizing live unsaved changes in open Neovim buffers over disk. "
+    .. "Returns condensed `path:line: text` lines capped at `search_limit` by default.",
   inputSchema = {
     type = "object",
     properties = {
@@ -526,6 +541,14 @@ registry.register("search_files", {
       ignore_case = {
         type = "boolean",
         description = "Case-insensitive search. Default: false.",
+      },
+      limit = {
+        type = "integer",
+        description = "Maximum matches to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return all matches without line-length clipping. Default: false.",
       },
     },
     required = { "pattern" },
@@ -547,7 +570,27 @@ registry.register("search_files", {
     ignore_case = args.ignore_case == true,
   })
 
-  return vim.json.encode(results)
+  local verbose = args.verbose == true
+  local files_seen = {}
+  local file_count = 0
+  local lines = {}
+  for _, r in ipairs(results) do
+    if not files_seen[r.file] then
+      files_seen[r.file] = true
+      file_count = file_count + 1
+    end
+    local mod_mark = r.modified and "*" or ""
+    local body = verbose and r.text or format.clip_line(vim.trim(r.text), nil, false)
+    table.insert(lines, string.format("%s:%d%s: %s", r.file, r.line, mod_mark, body))
+  end
+
+  return format.join_capped(lines, {
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    empty = "No matches",
+    hint = string.format("across %d files; narrow pattern/path or raise limit", file_count),
+  })
 end)
 
 registry.register("diagnostics", {
@@ -556,7 +599,7 @@ registry.register("diagnostics", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get LSP diagnostics (errors, warnings, hints) for the workspace or a specific file (loads the file into a buffer if not yet open).",
+  description = "Get LSP diagnostics (errors, warnings, hints) for open buffers or a specific file (loads the file into a buffer if not yet open). Condensed 1-line format by default.",
   inputSchema = {
     type = "object",
     properties = {
@@ -568,6 +611,14 @@ registry.register("diagnostics", {
         type = "string",
         enum = { "error", "warn", "info", "hint" },
         description = "Filter by minimum severity. Default: all.",
+      },
+      limit = {
+        type = "integer",
+        description = "Max diagnostics to display. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Show full multi-line diagnostic messages and disable item cap. Default: false.",
       },
     },
   },
@@ -598,23 +649,38 @@ registry.register("diagnostics", {
   end
 
   local diagnostics = vim.diagnostic.get(bufnr, opts)
+  if #diagnostics == 0 then
+    return "No diagnostics"
+  end
 
-  local severity_names = { "ERROR", "WARN", "INFO", "HINT" }
-  local result = {}
+  local sev_short = { "E", "W", "I", "H" }
+  local counts = { 0, 0, 0, 0 }
+  local verbose = args.verbose == true
+  local lines = {}
+
   for _, d in ipairs(diagnostics) do
+    if d.severity and counts[d.severity] ~= nil then
+      counts[d.severity] = counts[d.severity] + 1
+    end
     local file = ""
     if d.bufnr and vim.api.nvim_buf_is_valid(d.bufnr) then
       file = buffer_io.rel_path(vim.api.nvim_buf_get_name(d.bufnr))
     end
-    table.insert(result, {
-      file = file,
-      line = d.lnum + 1,
-      column = d.col + 1,
-      message = d.message,
-      severity = severity_names[d.severity] or "UNKNOWN",
-      source = d.source,
-    })
+    local tag = sev_short[d.severity] or "?"
+    local src = (d.source and d.source ~= "") and (" [" .. d.source .. "]") or ""
+    local msg = d.message or ""
+    if not verbose then
+      msg = format.clip_line((msg:gsub("%s+", " ")), nil, false)
+    end
+    table.insert(lines, string.format("%s %s:%d:%d%s %s", tag, file, d.lnum + 1, d.col + 1, src, msg))
   end
 
-  return vim.json.encode(result)
+  local summary = string.format("%dE %dW %dI %dH (%d total)", counts[1], counts[2], counts[3], counts[4], #diagnostics)
+  return format.join_capped(lines, {
+    header = summary,
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    hint = "filter by path/severity or pass limit/verbose=true",
+  })
 end)

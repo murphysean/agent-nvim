@@ -81,11 +81,13 @@ prompts.register("neovim-prefer", {
     ) or "",
     "",
     "## Best Practices",
-    "- Read before editing — always check current buffer state first",
-    "- Use `buffer_edit` for precise text replacements (find → replace)",
+    "- Outputs are **condensed by default** (`read_file` returns 100 lines, search/list/exec outputs are capped) to preserve context",
+    "- Pass `start_line`/`end_line`, `limit`, or `verbose = true` only when you specifically need a larger range or full details",
+    "- Read before editing — `read_file` automatically prefers open Neovim buffers (including unsaved changes) and opens a buffer if needed",
+    "- Use `edit_file` (saves to disk) or `buffer_edit` (in-memory buffer edit) for surgical text replacements",
     "- Use `write_file` only for new files or complete rewrites",
     "- Check `diagnostics` after edits to verify no errors introduced",
-    "- Use `lsp_symbols` to understand file structure before making changes",
+    "- Use `lsp_symbols` to inspect structural file outlines quickly before reading large files",
     "- Notify the user of important actions via `notify`",
   }, "\n")
 

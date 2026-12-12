@@ -1,5 +1,6 @@
 local registry = require("agent-nvim.mcp.registry")
 local util = require("agent-nvim.util")
+local format = require("agent-nvim.tools.format")
 
 local function code_execution_allowed()
   local config = require("agent-nvim").config
@@ -14,13 +15,21 @@ registry.register("nvim_exec", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Execute a Neovim Ex command (like typing ':' followed by a command). Returns the output. WARNING: executes arbitrary code with full system access. Disable with allow_code_execution = false.",
+  description = "Execute a Neovim Ex command and return condensed output (capped at `exec_max_lines` unless max_lines or verbose=true). WARNING: executes arbitrary code. Disable with allow_code_execution = false.",
   inputSchema = {
     type = "object",
     properties = {
       command = {
         type = "string",
         description = "The Ex command to execute (without the leading ':')",
+      },
+      max_lines = {
+        type = "integer",
+        description = "Max output lines. Default: config.tools.exec_max_lines (80).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return full untruncated command output. Default false.",
       },
     },
     required = { "command" },
@@ -30,7 +39,14 @@ registry.register("nvim_exec", {
     error("Code execution is disabled (allow_code_execution = false)")
   end
   local output = vim.api.nvim_exec2(args.command, { output = true })
-  return output.output or ""
+  local raw = output.output or ""
+  if raw == "" then
+    return "OK"
+  end
+  return format.truncate_output(raw, {
+    max_lines = args.max_lines,
+    verbose = args.verbose == true,
+  })
 end)
 
 registry.register("nvim_eval", {
@@ -41,13 +57,17 @@ registry.register("nvim_eval", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Evaluate a Vimscript expression and return the result. WARNING: can execute arbitrary code via system(). Disable with allow_code_execution = false.",
+  description = "Evaluate a Vimscript expression and return condensed result. WARNING: can execute arbitrary code. Disable with allow_code_execution = false.",
   inputSchema = {
     type = "object",
     properties = {
       expr = {
         type = "string",
         description = "Vimscript expression to evaluate",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return full untruncated result. Default false.",
       },
     },
     required = { "expr" },
@@ -57,10 +77,8 @@ registry.register("nvim_eval", {
     error("Code execution is disabled (allow_code_execution = false)")
   end
   local result = vim.fn.eval(args.expr)
-  if type(result) == "string" then
-    return result
-  end
-  return vim.json.encode(result)
+  local text = type(result) == "string" and result or vim.json.encode(result)
+  return format.truncate_output(text, { verbose = args.verbose == true })
 end)
 
 registry.register("lua_exec", {
@@ -71,13 +89,17 @@ registry.register("lua_exec", {
     idempotentHint = false,
     openWorldHint = true,
   },
-  description = "Execute Lua code in the Neovim Lua runtime with full access to vim.api, vim.fn, io, os, etc. Return a value by assigning to a local 'result' variable. WARNING: unsandboxed arbitrary code execution. Disable with allow_code_execution = false.",
+  description = "Execute Lua code in the Neovim runtime. Assign to `result` to return a value (condensed unless verbose=true). WARNING: unsandboxed code execution. Disable with allow_code_execution = false.",
   inputSchema = {
     type = "object",
     properties = {
       code = {
         type = "string",
         description = "Lua code to execute",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return full untruncated result. Default false.",
       },
     },
     required = { "code" },
@@ -95,12 +117,10 @@ registry.register("lua_exec", {
     error("Lua runtime error: " .. tostring(result))
   end
   if result == nil then
-    return "OK (no return value)"
+    return "OK"
   end
-  if type(result) == "string" then
-    return result
-  end
-  return vim.json.encode(result)
+  local text = type(result) == "string" and result or vim.json.encode(result)
+  return format.truncate_output(text, { verbose = args.verbose == true })
 end)
 
 registry.register("keymap_list", {
@@ -109,41 +129,68 @@ registry.register("keymap_list", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "List keymaps for a given mode",
+  description = "List keymaps for a mode in condensed 1-line form, capped at `search_limit` by default. Use `filter` to narrow by key or description.",
   inputSchema = {
     type = "object",
     properties = {
       mode = {
         type = "string",
-        description = "Mode: 'n' (normal), 'i' (insert), 'v' (visual), 'x' (visual block), etc. Default 'n'.",
+        description = "Mode: 'n' (normal), 'i' (insert), 'v' (visual), 't' (terminal), etc. Default 'n'.",
       },
       buffer_local = {
         type = "boolean",
-        description = "Only show buffer-local keymaps. Default false.",
+        description = "Only show buffer-local keymaps for the active code buffer. Default false.",
+      },
+      filter = {
+        type = "string",
+        description = "Case-insensitive substring filter matched against lhs, desc, or rhs.",
+      },
+      limit = {
+        type = "integer",
+        description = "Maximum keymaps to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Include full rhs mappings and disable default cap. Default false.",
       },
     },
   },
 }, function(args)
   local mode = args.mode or "n"
-  local maps
+  local maps = args.buffer_local and vim.api.nvim_buf_get_keymap(util.code_buf(), mode) or vim.api.nvim_get_keymap(mode)
+  local needle = args.filter and args.filter:lower() or nil
+  local verbose = args.verbose == true
+  local lines = {}
 
-  if args.buffer_local then
-    maps = vim.api.nvim_buf_get_keymap(util.code_buf(), mode)
-  else
-    maps = vim.api.nvim_get_keymap(mode)
-  end
-
-  local result = {}
   for _, map in ipairs(maps) do
-    table.insert(result, {
-      lhs = map.lhs,
-      rhs = map.rhs or (map.callback and "<Lua function>") or "",
-      desc = map.desc or "",
-      buffer = map.buffer ~= 0,
-    })
+    local lhs = map.lhs or ""
+    local rhs = map.rhs or (map.callback and "<Lua>") or ""
+    local desc = map.desc or ""
+    local keep = true
+    if needle then
+      local hay = (lhs .. " " .. desc .. " " .. rhs):lower()
+      keep = hay:find(needle, 1, true) ~= nil
+    end
+    if keep then
+      local scope = (map.buffer and map.buffer ~= 0) and " [buf]" or ""
+      if verbose then
+        local detail = desc ~= "" and (desc .. " (" .. rhs .. ")") or rhs
+        table.insert(lines, string.format("%s  %-16s %s%s", mode, lhs, detail, scope))
+      else
+        local label = desc ~= "" and desc or format.clip_line(rhs, 60, false)
+        table.insert(lines, string.format("%s  %-16s %s%s", mode, lhs, label, scope))
+      end
+    end
   end
 
-  return vim.json.encode(result)
+  table.sort(lines)
+  return format.join_capped(lines, {
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    empty = "No matching keymaps",
+    hint = "pass filter='<key>' or limit/verbose=true",
+  })
 end)
 
 registry.register("user_command_list", {
@@ -152,35 +199,60 @@ registry.register("user_command_list", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "List available user-defined commands",
+  description = "List user-defined commands in condensed 1-line form, capped at `search_limit` by default. Use `filter` to search commands.",
   inputSchema = {
     type = "object",
     properties = {
       buffer_local = {
         type = "boolean",
-        description = "Only show buffer-local commands. Default false.",
+        description = "Only show buffer-local commands on the active code buffer. Default false.",
+      },
+      filter = {
+        type = "string",
+        description = "Case-insensitive substring filter matched against command name or definition.",
+      },
+      limit = {
+        type = "integer",
+        description = "Maximum commands to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return all commands uncapped with full definitions. Default false.",
       },
     },
   },
 }, function(args)
-  local cmds
-  if args.buffer_local then
-    cmds = vim.api.nvim_buf_get_commands(util.code_buf(), {})
-  else
-    cmds = vim.api.nvim_get_commands({})
+  local cmds = args.buffer_local and vim.api.nvim_buf_get_commands(util.code_buf(), {}) or vim.api.nvim_get_commands({})
+  local needle = args.filter and args.filter:lower() or nil
+  local verbose = args.verbose == true
+  local names = {}
+  for name in pairs(cmds) do
+    table.insert(names, name)
+  end
+  table.sort(names)
+
+  local lines = {}
+  for _, name in ipairs(names) do
+    local cmd = cmds[name]
+    local def = cmd.definition or ""
+    local keep = true
+    if needle then
+      keep = (name .. " " .. def):lower():find(needle, 1, true) ~= nil
+    end
+    if keep then
+      local detail = verbose and def or format.clip_line(def, 80, false)
+      local suffix = detail ~= "" and (" — " .. detail) or ""
+      table.insert(lines, string.format(":%s (%s)%s", name, cmd.nargs or "0", suffix))
+    end
   end
 
-  local result = {}
-  for name, cmd in pairs(cmds) do
-    table.insert(result, {
-      name = name,
-      definition = cmd.definition or "",
-      nargs = cmd.nargs,
-      description = cmd.definition or "",
-    })
-  end
-
-  return vim.json.encode(result)
+  return format.join_capped(lines, {
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    empty = "No matching commands",
+    hint = "pass filter='<name>' or limit/verbose=true",
+  })
 end)
 
 registry.register("option_get", {
@@ -200,7 +272,7 @@ registry.register("option_get", {
       scope = {
         type = "string",
         enum = { "global", "local" },
-        description = "Option scope. Default: effective value.",
+        description = "Option scope. Default: effective value on active code buffer.",
       },
     },
     required = { "name" },
@@ -209,12 +281,15 @@ registry.register("option_get", {
   local opts = {}
   if args.scope == "global" then
     opts.scope = "global"
-  elseif args.scope == "local" then
+  else
     opts.buf = util.code_buf()
   end
 
-  local value = vim.api.nvim_get_option_value(args.name, opts)
-  return vim.json.encode({ name = args.name, value = value })
+  local ok, value = pcall(vim.api.nvim_get_option_value, args.name, opts)
+  if not ok then
+    value = vim.api.nvim_get_option_value(args.name, {})
+  end
+  return string.format("%s = %s", args.name, vim.inspect(value))
 end)
 
 registry.register("option_set", {
@@ -239,7 +314,7 @@ registry.register("option_set", {
       scope = {
         type = "string",
         enum = { "global", "local" },
-        description = "Option scope. Default: local.",
+        description = "Option scope. Default: local to active code buffer.",
       },
     },
     required = { "name", "value" },
@@ -253,7 +328,7 @@ registry.register("option_set", {
   end
 
   vim.api.nvim_set_option_value(args.name, args.value, opts)
-  return string.format("Option '%s' set to %s", args.name, vim.inspect(args.value))
+  return string.format("%s = %s", args.name, vim.inspect(args.value))
 end)
 
 registry.register("notify", {
@@ -297,42 +372,44 @@ registry.register("nvim_info", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get information about the current Neovim instance: version, cwd, loaded plugins, runtimepath",
+  description = "Get concise Neovim instance info (version, cwd, plugin count). Pass verbose=true to list all loaded plugin names.",
   inputSchema = {
     type = "object",
-    properties = vim.empty_dict(),
+    properties = {
+      verbose = {
+        type = "boolean",
+        description = "Include full list of installed/loaded plugins. Default false.",
+      },
+    },
   },
-}, function(_)
+}, function(args)
   local version = vim.version()
-  local result = {
-    version = string.format("%d.%d.%d", version.major, version.minor, version.patch),
-    cwd = vim.fn.getcwd(),
-    vimrc = vim.env.MYVIMRC or "",
-    plugins = {},
-  }
-
-  local packpath = vim.o.packpath
-  if packpath then
-    for _, path in ipairs(vim.split(packpath, ",")) do
-      local start_dir = path .. "/pack/*/start/*"
-      local opt_dir = path .. "/pack/*/opt/*"
-      for _, dir in ipairs(vim.fn.glob(start_dir, false, true)) do
-        table.insert(result.plugins, vim.fn.fnamemodify(dir, ":t"))
-      end
-      for _, dir in ipairs(vim.fn.glob(opt_dir, false, true)) do
-        table.insert(result.plugins, vim.fn.fnamemodify(dir, ":t") .. " (opt)")
-      end
-    end
-  end
+  local ver_str = string.format("%d.%d.%d", version.major, version.minor, version.patch)
+  local plugins = {}
 
   local lazy_ok, lazy = pcall(require, "lazy")
   if lazy_ok then
-    result.plugins = {}
-    local plugins = lazy.plugins()
-    for _, plugin in ipairs(plugins) do
-      table.insert(result.plugins, plugin.name or plugin[1])
+    for _, plugin in ipairs(lazy.plugins()) do
+      table.insert(plugins, plugin.name or plugin[1])
+    end
+  else
+    local packpath = vim.o.packpath
+    if packpath then
+      for _, path in ipairs(vim.split(packpath, ",")) do
+        for _, dir in ipairs(vim.fn.glob(path .. "/pack/*/start/*", false, true)) do
+          table.insert(plugins, vim.fn.fnamemodify(dir, ":t"))
+        end
+        for _, dir in ipairs(vim.fn.glob(path .. "/pack/*/opt/*", false, true)) do
+          table.insert(plugins, vim.fn.fnamemodify(dir, ":t") .. " (opt)")
+        end
+      end
     end
   end
+  table.sort(plugins)
 
-  return vim.json.encode(result)
+  local summary = string.format("Neovim %s | cwd: %s | plugins: %d", ver_str, vim.fn.getcwd(), #plugins)
+  if args and args.verbose and #plugins > 0 then
+    return summary .. "\n" .. table.concat(plugins, ", ")
+  end
+  return summary
 end)

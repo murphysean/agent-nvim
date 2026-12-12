@@ -1,6 +1,7 @@
 local registry = require("agent-nvim.mcp.registry")
 local buffer_io = require("agent-nvim.buffer_io")
 local util = require("agent-nvim.util")
+local format = require("agent-nvim.tools.format")
 
 local SYMBOL_KINDS = {
   [1] = "File",
@@ -29,6 +30,17 @@ local SYMBOL_KINDS = {
   [24] = "Event",
   [25] = "Operator",
   [26] = "TypeParameter",
+}
+
+local NOISY_SYMBOL_KINDS = {
+  Variable = true,
+  String = true,
+  Number = true,
+  Boolean = true,
+  Array = true,
+  Object = true,
+  Key = true,
+  Null = true,
 }
 
 local function resolve_lsp_target(args)
@@ -96,23 +108,33 @@ registry.register("lsp_get_clients", {
         type = "integer",
         description = "Optional buffer number.",
       },
+      verbose = {
+        type = "boolean",
+        description = "Include root_dir and filetypes list. Default false.",
+      },
     },
   },
 }, function(args)
   local bufnr = resolve_lsp_target(args)
   local clients = vim.lsp.get_clients({ bufnr = bufnr })
-  local result = {}
-
-  for _, client in ipairs(clients) do
-    table.insert(result, {
-      id = client.id,
-      name = client.name,
-      root_dir = client.config.root_dir,
-      filetypes = client.config.filetypes or {}, ---@diagnostic disable-line: undefined-field
-    })
+  if #clients == 0 then
+    return "No active LSP clients"
   end
 
-  return vim.json.encode(result)
+  local lines = {}
+  for _, client in ipairs(clients) do
+    if args.verbose then
+      local fts = table.concat(client.config.filetypes or {}, ",") ---@diagnostic disable-line: undefined-field
+      table.insert(
+        lines,
+        string.format("%s (id=%d) root=%s filetypes=[%s]", client.name, client.id, client.config.root_dir or "", fts)
+      )
+    else
+      table.insert(lines, string.format("%s (id=%d)", client.name, client.id))
+    end
+  end
+
+  return table.concat(lines, "\n")
 end)
 
 registry.register("lsp_goto_definition", {
@@ -177,17 +199,29 @@ registry.register("lsp_goto_definition", {
     end
   end
 
-  if #locations > 0 then
-    local def_buf = buffer_io.ensure_buffer(locations[1].abs_file, { display_path = locations[1].file })
-    if def_buf then
-      util.show_buffer_in_code_window(def_buf, locations[1].line, locations[1].column - 1, { focus = false })
-    end
-    for _, loc in ipairs(locations) do
-      loc.abs_file = nil
-    end
+  if #locations == 0 then
+    return "No definition found"
   end
 
-  return vim.json.encode(locations)
+  local first_buf = buffer_io.ensure_buffer(locations[1].abs_file, { display_path = locations[1].file })
+  if first_buf then
+    util.show_buffer_in_code_window(first_buf, locations[1].line, locations[1].column - 1, { focus = false })
+  end
+
+  local out = {}
+  for _, loc in ipairs(locations) do
+    local b = buffer_io.ensure_buffer(loc.abs_file, { display_path = loc.file })
+    local preview = ""
+    if b and vim.api.nvim_buf_is_loaded(b) then
+      local l = vim.api.nvim_buf_get_lines(b, loc.line - 1, loc.line, false)[1]
+      if l and vim.trim(l) ~= "" then
+        preview = ": " .. format.clip_line(vim.trim(l), nil, false)
+      end
+    end
+    table.insert(out, string.format("%s:%d:%d%s", loc.file, loc.line, loc.column, preview))
+  end
+
+  return table.concat(out, "\n")
 end)
 
 registry.register("lsp_references", {
@@ -196,7 +230,7 @@ registry.register("lsp_references", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Find all references to the symbol at a position in the active code buffer (or specified path)",
+  description = "Find references to the symbol at a position (condensed `path:line:col: text`, capped at `search_limit` by default).",
   inputSchema = {
     type = "object",
     properties = {
@@ -216,6 +250,14 @@ registry.register("lsp_references", {
         type = "integer",
         description = "Column (1-indexed). Default: code cursor column.",
       },
+      limit = {
+        type = "integer",
+        description = "Maximum references to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return all references without clipping line previews. Default false.",
+      },
     },
   },
 }, function(args)
@@ -225,10 +267,11 @@ registry.register("lsp_references", {
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/references", params, 10000)
 
   if not results then
-    return vim.json.encode({})
+    return "No references found"
   end
 
-  local locations = {}
+  local verbose = args.verbose == true
+  local lines = {}
   for _, server_result in pairs(results) do
     if server_result.result then
       for _, item in ipairs(server_result.result) do
@@ -241,21 +284,27 @@ registry.register("lsp_references", {
           local line_text = ""
           local ref_buf = buffer_io.ensure_buffer(file)
           if ref_buf and vim.api.nvim_buf_is_loaded(ref_buf) then
-            local lines = vim.api.nvim_buf_get_lines(ref_buf, lnum - 1, lnum, false)
-            line_text = lines[1] or ""
+            local raw = vim.api.nvim_buf_get_lines(ref_buf, lnum - 1, lnum, false)[1] or ""
+            line_text = verbose and raw or format.clip_line(vim.trim(raw), nil, false)
           end
-          table.insert(locations, {
-            file = buffer_io.rel_path(file),
-            line = lnum,
-            column = col_num,
-            text = line_text,
-          })
+          local rel = buffer_io.rel_path(file)
+          if line_text ~= "" then
+            table.insert(lines, string.format("%s:%d:%d: %s", rel, lnum, col_num, line_text))
+          else
+            table.insert(lines, string.format("%s:%d:%d", rel, lnum, col_num))
+          end
         end
       end
     end
   end
 
-  return vim.json.encode(locations)
+  return format.join_capped(lines, {
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = verbose,
+    empty = "No references found",
+    hint = "pass limit or verbose=true for all references",
+  })
 end)
 
 registry.register("lsp_hover", {
@@ -264,7 +313,7 @@ registry.register("lsp_hover", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get hover information (type info, docs) for the symbol at a position",
+  description = "Get hover information (type signature and docs) for the symbol at a position. Capped at `hover_max_lines` unless verbose=true.",
   inputSchema = {
     type = "object",
     properties = {
@@ -284,6 +333,10 @@ registry.register("lsp_hover", {
         type = "integer",
         description = "Column (1-indexed). Default: code cursor column.",
       },
+      verbose = {
+        type = "boolean",
+        description = "Return full untruncated hover documentation. Default false.",
+      },
     },
   },
 }, function(args)
@@ -295,13 +348,16 @@ registry.register("lsp_hover", {
     return "No hover info available"
   end
 
+  local text = nil
   for _, server_result in pairs(results) do
     if server_result.result and server_result.result.contents then
       local contents = server_result.result.contents
       if type(contents) == "string" then
-        return contents
+        text = contents
+        break
       elseif contents.value then
-        return contents.value
+        text = contents.value
+        break
       elseif type(contents) == "table" then
         local parts = {}
         for _, part in ipairs(contents) do
@@ -311,12 +367,22 @@ registry.register("lsp_hover", {
             table.insert(parts, part.value)
           end
         end
-        return table.concat(parts, "\n")
+        text = table.concat(parts, "\n")
+        break
       end
     end
   end
 
-  return "No hover info available"
+  if not text or vim.trim(text) == "" then
+    return "No hover info available"
+  end
+
+  local lines = vim.split(vim.trim(text), "\n", { plain = true })
+  return format.join_capped(lines, {
+    default_limit = format.cfg().hover_max_lines,
+    verbose = args.verbose == true,
+    hint = "pass verbose=true for full hover docs",
+  })
 end)
 
 registry.register("lsp_symbols", {
@@ -325,7 +391,7 @@ registry.register("lsp_symbols", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Get document symbols (functions, classes, variables, etc.) from the active code buffer or specified file",
+  description = "Get structural document symbols (functions, methods, classes, modules, constants) in condensed outline form. Pass verbose=true to include local variables/literals.",
   inputSchema = {
     type = "object",
     properties = {
@@ -337,6 +403,14 @@ registry.register("lsp_symbols", {
         type = "integer",
         description = "Buffer number. Default: active code buffer.",
       },
+      limit = {
+        type = "integer",
+        description = "Max symbols to return. Default: 100.",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Include noisy inner symbol kinds (Variable, String, etc.) and disable cap. Default false.",
+      },
     },
   },
 }, function(args)
@@ -345,23 +419,25 @@ registry.register("lsp_symbols", {
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/documentSymbol", params, 5000)
 
   if not results then
-    return vim.json.encode({})
+    return "No symbols found"
   end
 
+  local verbose = args.verbose == true
   local function flatten_symbols(symbols, parent_name)
     local flat = {}
     for _, sym in ipairs(symbols) do
+      local kind = SYMBOL_KINDS[sym.kind] or "Unknown"
       local name = sym.name
       if parent_name then
         name = parent_name .. "." .. name
       end
       local range = sym.range or (sym.location and sym.location.range)
-      table.insert(flat, {
-        name = name,
-        kind = SYMBOL_KINDS[sym.kind] or "Unknown",
-        line = range and (range.start.line + 1) or 0,
-        end_line = range and (range["end"].line + 1) or 0,
-      })
+      if verbose or not NOISY_SYMBOL_KINDS[kind] then
+        local s_line = range and (range.start.line + 1) or 0
+        local e_line = range and (range["end"].line + 1) or s_line
+        local span = (e_line > s_line) and string.format("L%d-%d", s_line, e_line) or string.format("L%d", s_line)
+        table.insert(flat, string.format("%s %s (%s)", kind, name, span))
+      end
       if sym.children then
         vim.list_extend(flat, flatten_symbols(sym.children, sym.name))
       end
@@ -376,7 +452,13 @@ registry.register("lsp_symbols", {
     end
   end
 
-  return vim.json.encode(all_symbols)
+  return format.join_capped(all_symbols, {
+    limit = args.limit,
+    default_limit = 100,
+    verbose = verbose,
+    empty = "No symbols found",
+    hint = "pass limit or verbose=true for all symbols",
+  })
 end)
 
 registry.register("lsp_workspace_symbols", {
@@ -385,19 +467,26 @@ registry.register("lsp_workspace_symbols", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Search for symbols across the entire workspace/project",
+  description = "Search for symbols across the workspace (`Kind name — path:line`, capped at `search_limit` by default).",
   inputSchema = {
     type = "object",
     properties = {
       query = {
         type = "string",
-        description = "Symbol name query (supports fuzzy matching depending on the LSP server)",
+        description = "Symbol name query",
+      },
+      limit = {
+        type = "integer",
+        description = "Max symbols to return. Default: config.tools.search_limit (50).",
+      },
+      verbose = {
+        type = "boolean",
+        description = "Return all matching symbols uncapped. Default false.",
       },
     },
     required = { "query" },
   },
 }, function(args)
-  -- Pick a buffer that actually has an LSP client attached (never a chat/term buf).
   local bufnr = util.code_buf()
   if #vim.lsp.get_clients({ bufnr = bufnr }) == 0 then
     local any_clients = vim.lsp.get_clients()
@@ -415,29 +504,32 @@ registry.register("lsp_workspace_symbols", {
   local results = vim.lsp.buf_request_sync(bufnr, "workspace/symbol", params, 10000)
 
   if not results then
-    return vim.json.encode({})
+    return "No workspace symbols found"
   end
 
-  local symbols = {}
+  local lines = {}
   for _, server_result in pairs(results) do
     if server_result.result then
       for _, sym in ipairs(server_result.result) do
         local location = sym.location
         local uri = location and location.uri
         local range = location and location.range
-
-        table.insert(symbols, {
-          name = sym.name,
-          kind = SYMBOL_KINDS[sym.kind] or "Unknown",
-          file = uri and buffer_io.rel_path(vim.uri_to_fname(uri)) or "",
-          line = range and (range.start.line + 1) or 0,
-          container = sym.containerName or "",
-        })
+        local kind = SYMBOL_KINDS[sym.kind] or "Symbol"
+        local file = uri and buffer_io.rel_path(vim.uri_to_fname(uri)) or "?"
+        local lnum = range and (range.start.line + 1) or 0
+        local container = (sym.containerName and sym.containerName ~= "") and (" [" .. sym.containerName .. "]") or ""
+        table.insert(lines, string.format("%s %s%s — %s:%d", kind, sym.name, container, file, lnum))
       end
     end
   end
 
-  return vim.json.encode(symbols)
+  return format.join_capped(lines, {
+    limit = args.limit,
+    default_limit = format.cfg().search_limit,
+    verbose = args.verbose == true,
+    empty = "No workspace symbols found",
+    hint = "narrow query or pass limit/verbose=true",
+  })
 end)
 
 registry.register("lsp_rename", {
@@ -527,6 +619,10 @@ registry.register("lsp_code_actions", {
         type = "integer",
         description = "Line number (1-indexed). Default: code cursor line.",
       },
+      apply = {
+        type = "integer",
+        description = "1-based index of the code action to apply.",
+      },
       apply_first = {
         type = "boolean",
         description = "Automatically apply the first available action. Default false.",
@@ -545,7 +641,7 @@ registry.register("lsp_code_actions", {
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/codeAction", params, 5000)
 
   if not results then
-    return vim.json.encode({})
+    return "No code actions available"
   end
 
   local actions = {}
@@ -560,18 +656,29 @@ registry.register("lsp_code_actions", {
     end
   end
 
-  if args.apply_first and #actions > 0 then
+  if #actions == 0 then
+    return "No code actions available"
+  end
+
+  local apply_idx = args.apply or (args.apply_first and 1 or nil)
+  if apply_idx and actions[apply_idx] then
+    local target_title = actions[apply_idx].title
     local win = util.show_buffer_in_code_window(bufnr, line, col, { focus = false })
     vim.api.nvim_win_call(win, function()
       vim.lsp.buf.code_action({
         apply = true,
         filter = function(a)
-          return a.title == actions[1].title
+          return a.title == target_title
         end,
       })
     end)
-    return "Applied action: " .. actions[1].title
+    return "Applied action: " .. target_title
   end
 
-  return vim.json.encode(actions)
+  local lines = {}
+  for i, a in ipairs(actions) do
+    local kind = a.kind and (" [" .. a.kind .. "]") or ""
+    table.insert(lines, string.format("%d. %s%s", i, a.title, kind))
+  end
+  return table.concat(lines, "\n")
 end)
