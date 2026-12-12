@@ -1,30 +1,20 @@
---- Chat UI: a single bottom split that hosts whichever chat buffer is
---- currently active. The buffer holds:
----   1. Streamed chat history (read-only above the prompt marker).
----   2. A "> " prompt region at the bottom (multiline). <C-s> sends.
+--- Chat UI: workspace-native browser-style layout.
 ---
---- Tool-call rendering, two modes selected by the `chat.tool_output` option:
----
----   false (legacy): each tool_call notification appends a single status line
----   ("⏳ Edit: lua/foo.lua") and stashes its line number in
----   chat.tool_lines[toolCallId]. Subsequent tool_call_update notifications
----   rewrite that line with the new icon + title.
----
----   true (default): two lines per call — a stable "Tool Call:" line written
----   when the call starts, plus a "Tool Result:" line appended once the call
----   reaches a terminal status. This keeps the call/result order visible
----   instead of overwriting the request with its own outcome.
----
---- The chat winbar renders tabs for all open chats (e.g. "[1] [2*] [3]") so
---- the user can see and click between them.
+---   1. A listed, read-only (`modifiable = false`) transcript buffer displayed
+---      in the main workspace buffer area (appears as a normal buffer tab in
+---      NvChad's `tabufline` / `:ls`), selectable for visual yanks and equipped
+---      with `gf`/`gF`/`<CR>` (goto file:line) and `gd` (goto symbol/function).
+---   2. A paired bottom terminal composer window (`agent-nvim.chat.input`),
+---      reusing NvChad's bottom terminal slot when available, where you type
+---      prompts, queue follow-ups while the LLM streams, or steer mid-turn.
 
 local sessions = require("agent-nvim.chat.sessions")
 local markdown = require("agent-nvim.chat.markdown")
+local util = require("agent-nvim.util")
 
 local M = {}
 
 local NS = vim.api.nvim_create_namespace("acp_chat_ui")
-local PROMPT_PREFIX = "[C-s] > "
 
 --- Highlight groups for the chat transcript. Linked (not hard-coded) so the
 --- active colorscheme decides the actual colours, and `default = true` so a
@@ -168,26 +158,50 @@ function M.jump_prev_block(chat)
   end
 end
 
---- Create a new chat buffer (not yet attached to a session).
-local PROMPT_MARK_NS = vim.api.nvim_create_namespace("acp_chat_prompt")
-
---- Get the 0-indexed line where the prompt region starts.
---- The prompt mark is set when the buffer is created and stays anchored
---- via extmark, so it shifts as content is inserted above it.
-local function prompt_start_index(buf)
-  local marks = vim.api.nvim_buf_get_extmarks(buf, PROMPT_MARK_NS, 0, -1, {})
-  if marks[1] then
-    return marks[1][2]
+--- Temporarily unlock `modifiable` on the read-only transcript buffer to apply
+--- an internal render update, then re-lock it and advance any tail-following
+--- windows (browser sticky-scroll: auto-scrolls unless the user focused the
+--- transcript window and scrolled up into history).
+local function with_modifiable(buf, fn)
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return nil
   end
-  -- Fallback: last line.
-  return vim.api.nvim_buf_line_count(buf) - 1
+  local old_count = vim.api.nvim_buf_line_count(buf)
+  local cur_win = vim.api.nvim_get_current_win()
+  local follow_wins = {}
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == buf then
+      local cur_row = vim.api.nvim_win_get_cursor(w)[1]
+      if w ~= cur_win or cur_row >= math.max(1, old_count - 3) then
+        table.insert(follow_wins, w)
+      end
+    end
+  end
+
+  vim.bo[buf].modifiable = true
+  local ok, res = pcall(fn)
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.bo[buf].modifiable = false
+    local new_count = math.max(1, vim.api.nvim_buf_line_count(buf))
+    for _, w in ipairs(follow_wins) do
+      if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == buf then
+        pcall(vim.api.nvim_win_set_cursor, w, { new_count, 0 })
+      end
+    end
+  end
+  if not ok then
+    error(res)
+  end
+  return res
+end
+
+--- Exclusive end row of the transcript content (total buffer line count).
+local function prompt_start_index(buf)
+  return vim.api.nvim_buf_line_count(buf)
 end
 
 --- Get the exclusive end row of a block: the start of the next block, or the
---- prompt start if this is the last block. Used so each block is rendered as
---- its own markdown document (see _render_agent_markdown), preventing an
---- unclosed construct in one block from swallowing the highlighting of the
---- blocks that follow it.
+--- end of the transcript if this is the last block.
 local function block_end_row(chat, idx)
   local next_row = block_line(chat, idx + 1)
   if next_row then
@@ -198,40 +212,49 @@ end
 
 function M.create_buffer(chat_id)
   setup_highlights()
-  local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_name(buf, "acp-chat://" .. chat_id)
-  vim.api.nvim_set_option_value("buftype", "nofile", { buf = buf })
-  vim.api.nvim_set_option_value("bufhidden", "hide", { buf = buf })
-  vim.api.nvim_set_option_value("swapfile", false, { buf = buf })
-  vim.api.nvim_set_option_value("filetype", "acpchat", { buf = buf })
-  -- Disable completion in chat buffers — the prompt is for typing to the
-  -- agent, not for code completion. These buffer variables are checked by
-  -- blink.cmp (vim.b.completion) and nvim-cmp (vim.b.cmp_enabled).
+  -- Listed scratch buffer so it appears as a selectable tab in NvChad's
+  -- tabufline / `:ls` right inside the main editor workspace.
+  local buf = vim.api.nvim_create_buf(true, true)
+  vim.api.nvim_buf_set_name(buf, string.format("acp-chat://ai-chat-%s.md", chat_id))
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].buflisted = true
+  vim.bo[buf].filetype = "acpchat"
+  vim.bo[buf].path = ".,,**"
+  vim.b[buf].acp_chat_id = tostring(chat_id)
   vim.b[buf].completion = false
   vim.b[buf].cmp_enabled = false
 
-  -- Initial layout: a header line + a blank line + the prompt line.
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
-    "# acp-chat session " .. chat_id,
+    "# AI Chat #" .. chat_id,
     "",
-    PROMPT_PREFIX,
   })
+  vim.bo[buf].modifiable = false
 
-  -- Mark the prompt start so we can find it as content is inserted above.
-  vim.api.nvim_buf_set_extmark(buf, PROMPT_MARK_NS, 2, 0, {})
+  if type(vim.t.bufs) == "table" and not vim.tbl_contains(vim.t.bufs, buf) then
+    local tbufs = vim.t.bufs
+    table.insert(tbufs, buf)
+    vim.t.bufs = tbufs
+    pcall(vim.cmd, "redrawtabline")
+  end
 
   return buf
 end
 
---- Insert lines just above the prompt region. Returns the row of the first
---- inserted line (0-indexed).
+--- Append lines to the bottom of the read-only transcript. Returns the 0-indexed
+--- row of the first appended line.
 function M.insert_above_prompt(buf, lines)
   if not vim.api.nvim_buf_is_valid(buf) then
     return nil
   end
-  local plr = prompt_start_index(buf)
-  vim.api.nvim_buf_set_lines(buf, plr, plr, false, lines)
-  return plr
+  return with_modifiable(buf, function()
+    local plr = prompt_start_index(buf)
+    -- On a brand-new buffer whose trailing line is empty, overwrite that trailing
+    -- blank only if it's row 1? Keep simple append at `plr`.
+    vim.api.nvim_buf_set_lines(buf, plr, plr, false, lines)
+    return plr
+  end)
 end
 
 --- Width of the text area inside the chat window: winwidth() minus the space
@@ -303,17 +326,19 @@ end
 --- one behind; removing it keeps the transcript tight and lets a following rule
 --- see the real previous line.
 local function trim_trailing_blanks(buf)
-  local plr = prompt_start_index(buf)
-  local row = plr - 1
-  while row >= 0 do
-    local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
-    if line and line:match("^%s*$") then
-      vim.api.nvim_buf_set_lines(buf, row, row + 1, false, {})
-      row = row - 1
-    else
-      break
+  with_modifiable(buf, function()
+    local plr = prompt_start_index(buf)
+    local row = plr - 1
+    while row >= 1 do
+      local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
+      if line and line:match("^%s*$") then
+        vim.api.nvim_buf_set_lines(buf, row, row + 1, false, {})
+        row = row - 1
+      else
+        break
+      end
     end
-  end
+  end)
 end
 
 --- Draw a full-width rule, highlighting it as a block separator.
@@ -422,7 +447,9 @@ function M.replace_line(buf, row, text)
   if not vim.api.nvim_buf_is_valid(buf) then
     return
   end
-  vim.api.nvim_buf_set_lines(buf, row, row + 1, false, { text })
+  with_modifiable(buf, function()
+    vim.api.nvim_buf_set_lines(buf, row, row + 1, false, { text })
+  end)
 end
 
 --- Append streamed text from the agent. Chunks may arrive split across line
@@ -517,10 +544,12 @@ function M._rewrite_agent_block(chat)
   local lines = vim.split(chat.stream_buffer or "", "\n", { plain = true })
   -- A trailing newline yields a trailing empty line; drop it so the message
   -- ends cleanly at the prompt / next block.
-  while #lines > 0 and lines[#lines] == "" do
+  while #lines > 1 and lines[#lines] == "" do
     table.remove(lines)
   end
-  vim.api.nvim_buf_set_lines(buf, start_row, end_row, false, lines)
+  with_modifiable(buf, function()
+    vim.api.nvim_buf_set_lines(buf, start_row, end_row, false, lines)
+  end)
 end
 
 --- Throttle live markdown re-rendering while text keeps streaming.
@@ -1221,7 +1250,9 @@ function M.render_plan(chat, plan_entries)
   end
   if chat.plan_range then
     local s, e = chat.plan_range[1], chat.plan_range[2]
-    vim.api.nvim_buf_set_lines(buf, s, e, false, lines)
+    with_modifiable(buf, function()
+      vim.api.nvim_buf_set_lines(buf, s, e, false, lines)
+    end)
     chat.plan_range = { s, s + #lines }
   else
     local row = M.insert_above_prompt(buf, lines) or 0
@@ -1246,10 +1277,9 @@ function M.render_queue(chat)
     chat.queue_mark_start = nil
     chat.queue_mark_end = nil
     if s[1] and e[1] and e[1] >= s[1] then
-      local was_mod = vim.bo[buf].modifiable
-      vim.bo[buf].modifiable = true
-      pcall(vim.api.nvim_buf_set_lines, buf, s[1], math.min(e[1] + 1, prompt_start_index(buf)), false, {})
-      vim.bo[buf].modifiable = was_mod
+      with_modifiable(buf, function()
+        pcall(vim.api.nvim_buf_set_lines, buf, s[1], math.min(e[1] + 1, prompt_start_index(buf)), false, {})
+      end)
     end
   end
 
@@ -1264,15 +1294,12 @@ function M.render_queue(chat)
     table.insert(lines, string.format("  %s %s", badge, preview))
   end
 
-  local was_mod = vim.bo[buf].modifiable
-  vim.bo[buf].modifiable = true
   local row = M.insert_above_prompt(buf, lines)
   if row then
     hl_rows(buf, row, #lines, "AgentNvimMeta")
     chat.queue_mark_start = vim.api.nvim_buf_set_extmark(buf, NS, row, 0, { right_gravity = false })
     chat.queue_mark_end = vim.api.nvim_buf_set_extmark(buf, NS, row + #lines - 1, 0, { right_gravity = true })
   end
-  vim.bo[buf].modifiable = was_mod
 end
 
 --- Append a user prompt line above the prompt marker, formatted as input echo.
@@ -1367,9 +1394,6 @@ end
 local function chat_winbar()
   local list = sessions.list()
   local active = sessions.active()
-  if #list == 0 then
-    return "%#WinBar# acp-chat %*"
-  end
   local parts = { "%#WinBar# acp-chat " }
   for _, c in ipairs(list) do
     if not c then
@@ -1380,109 +1404,114 @@ local function chat_winbar()
       table.insert(parts, "%#WinBarNC#[" .. c.id .. "]%* ")
     end
   end
-  table.insert(parts, "%*")
+  table.insert(parts, "%#Comment# · CR/gf:goto file  gd:goto symbol  i:input  q:hide%*")
   return table.concat(parts, "")
 end
 
---- Open or focus the bottom split with the active chat's buffer.
-function M.show()
+--- Apply or clear chat-specific window options (`winbar`, `conceallevel`) on a
+--- main window depending on whether it currently displays an `acpchat` buffer.
+function M.sync_window_chrome(win)
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.bo[buf].filetype == "acpchat" then
+    local chat = sessions.get(vim.b[buf].acp_chat_id) or sessions.active()
+    pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(), { win = win })
+    M._apply_conceal(win, chat)
+  else
+    local cur_wb = vim.wo[win].winbar or ""
+    if cur_wb:find("acp%-chat") then
+      pcall(vim.api.nvim_set_option_value, "winbar", "", { win = win })
+      pcall(vim.api.nvim_set_option_value, "conceallevel", 0, { win = win })
+    end
+  end
+end
+
+--- Display the active chat's read-only transcript buffer in the main workspace
+--- buffer area and open/focus the bottom terminal composer window.
+function M.show(opts)
+  opts = opts or {}
   local active = sessions.active()
   if not active then
     return
   end
   sessions.clear_window()
-  local win = sessions.window()
-  if win then
-    vim.api.nvim_win_set_buf(win, active.buf)
-    vim.api.nvim_set_current_win(win)
-    pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(), { win = win })
-    M._apply_conceal(win, active)
-    return
+
+  -- 1. Place the read-only transcript buffer in the main editor window.
+  local existing_win = vim.fn.bufwinid(active.buf)
+  local main_win
+  if existing_win ~= -1 and vim.api.nvim_win_is_valid(existing_win) then
+    main_win = existing_win
+  else
+    main_win = util.ensure_code_window(active.buf, { focus = false })
+    vim.api.nvim_win_set_buf(main_win, active.buf)
   end
-  -- Open a new bottom split (15 lines tall by default).
-  vim.cmd("botright " .. (require("agent-nvim").config.chat_height or 15) .. "split")
-  win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, active.buf)
-  pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(), { win = win })
-  pcall(vim.api.nvim_set_option_value, "winfixheight", true, { win = win })
-  M._apply_conceal(win, active)
-  sessions.set_window(win)
+  sessions.set_window(main_win)
+  M.sync_window_chrome(main_win)
+
+  -- Scroll transcript to latest output.
+  local total = math.max(1, vim.api.nvim_buf_line_count(active.buf))
+  pcall(vim.api.nvim_win_set_cursor, main_win, { total, 0 })
+
+  -- 2. Open (or reuse NvChad's) bottom terminal window for prompt input.
+  local input = require("agent-nvim.chat.input")
+  input.show({ focus = opts.focus_input ~= false })
 end
 
---- Hide the chat window (keeps buffer + session alive).
+--- Hide the bottom terminal composer window and restore the previous code buffer
+--- in the main window (keeping the listed chat buffer & ACP session alive).
 function M.hide()
+  local input = require("agent-nvim.chat.input")
+  input.hide()
+
   local win = sessions.window()
-  if win then
-    pcall(vim.api.nvim_win_close, win, false)
-    sessions.set_window(nil)
+  if win and vim.api.nvim_win_is_valid(win) then
+    local cur_buf = vim.api.nvim_win_get_buf(win)
+    if vim.bo[cur_buf].filetype == "acpchat" then
+      local fallback = util.code_buf()
+      if fallback and fallback ~= cur_buf and vim.api.nvim_buf_is_valid(fallback) and util.is_code_buf(fallback) then
+        vim.api.nvim_win_set_buf(win, fallback)
+        M.sync_window_chrome(win)
+        vim.api.nvim_set_current_win(win)
+      end
+    end
   end
+  sessions.set_window(nil)
 end
 
---- Refresh the winbar of the chat window (after tab switch).
+--- Refresh the winbar of any window currently displaying a chat transcript.
 function M.refresh_winbar()
-  local win = sessions.window()
-  if win then
-    pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(), { win = win })
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(w) then
+      local b = vim.api.nvim_win_get_buf(w)
+      if vim.bo[b].filetype == "acpchat" then
+        M.sync_window_chrome(w)
+      end
+    end
   end
 end
 
---- Move cursor to the prompt line and enter insert mode at the end.
+--- Focus the bottom terminal composer window in Terminal mode.
 function M.focus_prompt()
   local active = sessions.active()
   if not active then
     return
   end
-  local win = sessions.window()
-  if not win or not vim.api.nvim_win_is_valid(win) then
-    return
+  local input = require("agent-nvim.chat.input")
+  if input.is_visible() then
+    input.focus()
   end
-  local prompt_row = prompt_start_index(active.buf)
-  local line = vim.api.nvim_buf_get_lines(active.buf, prompt_row, prompt_row + 1, false)[1] or ""
-  vim.api.nvim_set_current_win(win)
-  vim.api.nvim_win_set_cursor(win, { prompt_row + 1, #line })
-  vim.cmd("startinsert!")
 end
 
---- Read the user's typed prompt (possibly multiline) from the prompt region,
---- clear it back to a single prompt line, return the text.
---- If the prompt is empty, the buffer is left untouched.
-function M.consume_prompt(chat)
-  if not vim.api.nvim_buf_is_valid(chat.buf) then
-    return ""
-  end
-  local start = prompt_start_index(chat.buf)
-  local total = vim.api.nvim_buf_line_count(chat.buf)
-  local lines = vim.api.nvim_buf_get_lines(chat.buf, start, total, false)
-  -- Strip the prompt prefix from the first line.
-  if lines[1] then
-    lines[1] = lines[1]:sub(#PROMPT_PREFIX + 1)
-  end
-  -- Trim empty trailing lines.
-  while #lines > 0 and lines[#lines] == "" do
-    table.remove(lines)
-  end
-  local text = table.concat(lines, "\n")
-  -- Don't clear the prompt if it's empty — preserve the user's partial input.
-  if text == "" then
-    return ""
-  end
-  -- Reset to a single empty prompt line.
-  vim.api.nvim_buf_set_lines(chat.buf, start, total, false, { PROMPT_PREFIX })
-  -- Re-anchor the prompt extmark at the new prompt line.
-  vim.api.nvim_buf_clear_namespace(chat.buf, PROMPT_MARK_NS, 0, -1)
-  local new_prompt_row = vim.api.nvim_buf_line_count(chat.buf) - 1
-  vim.api.nvim_buf_set_extmark(chat.buf, PROMPT_MARK_NS, new_prompt_row, 0, {})
-  return text
+function M.consume_prompt(_)
+  return ""
 end
 
---- Returns true if cursor is within the prompt region.
-function M.in_prompt_region(buf)
-  local start = prompt_start_index(buf)
-  local cur = vim.api.nvim_win_get_cursor(0)[1] - 1
-  return cur >= start
+function M.in_prompt_region(_)
+  return false
 end
 
-M.PROMPT_PREFIX = PROMPT_PREFIX
 M.NS = NS
 
 return M

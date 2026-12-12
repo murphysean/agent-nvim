@@ -179,6 +179,12 @@ function M.ensure_buffer(filepath, opts)
   end
 
   vim.bo[bufnr].buflisted = listed
+  if listed and type(vim.t.bufs) == "table" and not vim.tbl_contains(vim.t.bufs, bufnr) then
+    local tbufs = vim.t.bufs
+    table.insert(tbufs, bufnr)
+    vim.t.bufs = tbufs
+    pcall(vim.cmd, "redrawtabline")
+  end
   vim.fn.bufload(bufnr)
 
   -- Ensure filetype detection runs on newly loaded buffers so Treesitter and

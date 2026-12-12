@@ -6,7 +6,7 @@
 # touches your running Neovim.
 #
 # usage: run.sh [--keep] [suite ...]
-#   suites: eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue (default: all)
+#   suites: eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue chat_ui
 #   --keep  leave the per-suite logs and ready files behind
 set -uo pipefail
 
@@ -21,7 +21,7 @@ fi
 if [ $# -gt 0 ]; then
   SUITES=("$@")
 else
-  SUITES=(eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue)
+  SUITES=(eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue chat_ui)
 fi
 
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agent-nvim-conformance.XXXXXX")
@@ -178,6 +178,13 @@ suite_acp_queue() {
   stop_nvim
 }
 
+suite_chat_ui() {
+  boot chat-ui "$MODERN" || return 1
+  run_suite chat_ui "$URL"
+  record "chat_ui" $?
+  stop_nvim
+}
+
 for suite in "${SUITES[@]}"; do
   case $suite in
     eras) suite_eras ;;
@@ -187,8 +194,9 @@ for suite in "${SUITES[@]}"; do
     tools_buffers) suite_tools_buffers ;;
     tools_condensed) suite_tools_condensed ;;
     acp_queue) suite_acp_queue ;;
+    chat_ui) suite_chat_ui ;;
     *)
-      echo "unknown suite: $suite (eras|subscriptions|shutdown|mrtr|tools_buffers|tools_condensed|acp_queue)"
+      echo "unknown suite: $suite (eras|subscriptions|shutdown|mrtr|tools_buffers|tools_condensed|acp_queue|chat_ui)"
       STATUS=1
       ;;
   esac

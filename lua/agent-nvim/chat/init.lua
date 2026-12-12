@@ -3,10 +3,28 @@
 
 local sessions = require("agent-nvim.chat.sessions")
 local ui = require("agent-nvim.chat.ui")
+local input = require("agent-nvim.chat.input")
+local nav = require("agent-nvim.chat.nav")
 local permission = require("agent-nvim.chat.permission")
 local AcpSession = require("agent-nvim.acp.session")
 
 local M = {}
+
+local chrome_augroup_ready = false
+local function ensure_chrome_autocmd()
+  if chrome_augroup_ready then
+    return
+  end
+  chrome_augroup_ready = true
+  local grp = vim.api.nvim_create_augroup("agent_nvim_chat_chrome", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
+    group = grp,
+    callback = function()
+      local win = vim.api.nvim_get_current_win()
+      ui.sync_window_chrome(win)
+    end,
+  })
+end
 
 --- Default agent spawn config. Overridable via setup({ acp = { ... } }).
 local function default_spawn()
@@ -176,6 +194,7 @@ end
 --- opts.spawn — optional custom spawn table (used by tests or custom agents).
 function M.new(opts)
   opts = opts or {}
+  ensure_chrome_autocmd()
   local plugin = require("agent-nvim")
   local chat_id = sessions.new_id()
   local buf = ui.create_buffer(chat_id)
@@ -191,15 +210,32 @@ function M.new(opts)
     queue_paused = false,
   }
   sessions.add(chat)
+  sessions.set_active(chat_id)
 
-  vim.keymap.set({ "n", "i" }, "<C-s>", function()
-    vim.cmd("stopinsert")
-    M.submit()
-  end, { buffer = buf, desc = "acp-chat: send prompt" })
-
+  -- Transcript navigation & workspace keymaps (buffer is modifiable=false, selectable).
   vim.keymap.set("n", "<CR>", function()
-    ui.focus_prompt()
-  end, { buffer = buf, desc = "acp-chat: focus prompt" })
+    nav.goto_under_cursor({ fallback_symbol = true })
+  end, { buffer = buf, desc = "acp-chat: goto file or symbol under cursor" })
+
+  vim.keymap.set("n", "gf", function()
+    nav.goto_under_cursor({ fallback_symbol = false })
+  end, { buffer = buf, desc = "acp-chat: goto file under cursor" })
+
+  vim.keymap.set("n", "gF", function()
+    nav.goto_under_cursor({ fallback_symbol = false })
+  end, { buffer = buf, desc = "acp-chat: goto file:line under cursor" })
+
+  vim.keymap.set("n", "gd", function()
+    nav.goto_symbol_under_cursor()
+  end, { buffer = buf, desc = "acp-chat: goto function/symbol definition" })
+
+  vim.keymap.set("n", "i", function()
+    input.focus()
+  end, { buffer = buf, desc = "acp-chat: focus terminal prompt composer" })
+
+  vim.keymap.set("n", "a", function()
+    input.focus()
+  end, { buffer = buf, desc = "acp-chat: focus terminal prompt composer" })
 
   vim.keymap.set("n", "]b", function()
     ui.jump_next_block(chat)
@@ -211,11 +247,49 @@ function M.new(opts)
 
   vim.keymap.set("n", "q", function()
     ui.hide()
-  end, { buffer = buf, desc = "acp-chat: hide window" })
+  end, { buffer = buf, desc = "acp-chat: hide chat windows" })
 
   vim.keymap.set("n", "<C-c>", function()
     M.cancel()
   end, { buffer = buf, desc = "acp-chat: cancel turn" })
+
+  -- Activate this chat session whenever the user switches to its buffer tab
+  -- (e.g. via NvChad tabufline or `:buffer`), and clean up if wiped/closed.
+  vim.api.nvim_create_autocmd("BufEnter", {
+    buffer = buf,
+    callback = function()
+      if sessions.get(chat_id) then
+        sessions.set_active(chat_id)
+        ui.refresh_winbar()
+        input.on_chat_state(chat)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+    buffer = buf,
+    once = true,
+    callback = function()
+      if chat._closing then
+        return
+      end
+      chat._closing = true
+      permission.cancel_for_chat(chat_id)
+      input.destroy_for_chat(chat)
+      if chat.session then
+        pcall(function()
+          chat.session:stop()
+        end)
+      end
+      sessions.remove(chat_id)
+      if not sessions.active() then
+        input.hide()
+      else
+        ui.refresh_winbar()
+        input.on_chat_state(sessions.active())
+      end
+    end,
+  })
 
   local sess = AcpSession.new({
     spawn = opts.spawn or default_spawn(),
@@ -380,11 +454,10 @@ function M.open()
   ui.focus_prompt()
 end
 
---- Toggle the chat window (hide if visible, show otherwise). Keeps session
---- and process alive when hidden.
+--- Toggle the chat workspace (hide composer + restore code buffer if open,
+--- otherwise show transcript buffer + bottom terminal composer).
 function M.toggle()
-  sessions.clear_window()
-  if sessions.window() then
+  if input.is_visible() then
     ui.hide()
   else
     M.open()
@@ -395,12 +468,14 @@ function M.next()
   sessions.next()
   ui.show()
   ui.refresh_winbar()
+  input.on_chat_state(sessions.active())
 end
 
 function M.prev()
   sessions.prev()
   ui.show()
   ui.refresh_winbar()
+  input.on_chat_state(sessions.active())
 end
 
 function M.switch(chat_id)
@@ -411,6 +486,7 @@ function M.switch(chat_id)
   sessions.set_active(chat_id)
   ui.show()
   ui.refresh_winbar()
+  input.on_chat_state(sessions.active())
 end
 
 function M.list()
@@ -442,18 +518,13 @@ function M.close()
   if not chat then
     return
   end
+  chat._closing = true
   permission.cancel_for_chat(chat.id)
-  local ok_in, input = pcall(require, "agent-nvim.chat.input")
-  if ok_in and input and input.destroy_for_chat then
-    pcall(input.destroy_for_chat, chat)
-  end
+  input.destroy_for_chat(chat)
   if chat.session then
     pcall(function()
       chat.session:stop()
     end)
-  end
-  if vim.api.nvim_buf_is_valid(chat.buf) then
-    pcall(vim.api.nvim_buf_delete, chat.buf, { force = true })
   end
   sessions.remove(chat.id)
   if sessions.active() then
@@ -461,6 +532,9 @@ function M.close()
     ui.refresh_winbar()
   else
     ui.hide()
+  end
+  if vim.api.nvim_buf_is_valid(chat.buf) then
+    pcall(vim.api.nvim_buf_delete, chat.buf, { force = true })
   end
 end
 
