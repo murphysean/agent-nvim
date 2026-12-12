@@ -359,7 +359,9 @@ M.CAPABILITIES = {
 local SERVER_INSTRUCTIONS = "Controls a live Neovim instance. All file/search/LSP tools prefer open Neovim buffers "
   .. "(including unsaved edits) and load unbuffered files into Neovim automatically. "
   .. "Tool outputs are condensed by default (e.g. read_file caps at 100 lines, search/list/exec outputs are bounded) "
-  .. "to protect context; pass explicit start_line/end_line, limit, max_lines, or verbose=true only when needed."
+  .. "to protect context; pass explicit start_line/end_line, limit, max_lines, or verbose=true only when needed. "
+  .. "Edits to existing files via edit_file/write_file may be gated by user diff approval (config.review_edits); "
+  .. "creating new files with write_file and lsp_rename apply directly."
 
 function M.discover_result()
   return {

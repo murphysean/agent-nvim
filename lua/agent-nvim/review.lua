@@ -186,6 +186,143 @@ local function compute_diff(old_lines, new_lines)
   return hunks
 end
 
+local function render_diff_extmarks(bufnr, start_line, old_lines, new_lines, header_prefix, footer_text)
+  local extmark_ids = {}
+  local hunks = compute_diff(old_lines, new_lines)
+
+  local removed_count = 0
+  local added_count = 0
+  for _, hunk in ipairs(hunks) do
+    if hunk.type == "change" then
+      removed_count = removed_count + #hunk.old_lines
+      added_count = added_count + #hunk.new_lines
+    end
+  end
+
+  local max_row = math.max(0, vim.api.nvim_buf_line_count(bufnr) - 1)
+  local header_row = math.max(0, math.min(start_line - 1, max_row))
+  local header_id = vim.api.nvim_buf_set_extmark(bufnr, ns, header_row, 0, {
+    virt_lines = {
+      {
+        {
+          string.format("─── %s: %d removed, %d added ───", header_prefix, removed_count, added_count),
+          "McpReviewInfo",
+        },
+      },
+    },
+    virt_lines_above = true,
+  })
+  table.insert(extmark_ids, header_id)
+
+  for _, hunk in ipairs(hunks) do
+    if hunk.type == "context" then
+      local lnum = math.max(0, math.min(start_line + hunk.old_start - 2, max_row))
+      local id = vim.api.nvim_buf_set_extmark(bufnr, ns, lnum, 0, {
+        sign_text = " ",
+        sign_hl_group = "McpReviewContext",
+      })
+      table.insert(extmark_ids, id)
+    elseif hunk.type == "change" then
+      for i, _ in ipairs(hunk.old_lines) do
+        local lnum = math.max(0, math.min(start_line + hunk.old_start + i - 3, max_row))
+        local id = vim.api.nvim_buf_set_extmark(bufnr, ns, lnum, 0, {
+          sign_text = "−",
+          sign_hl_group = "McpReviewDelText",
+          line_hl_group = "McpReviewDel",
+        })
+        table.insert(extmark_ids, id)
+
+        local new_counterpart = hunk.new_lines[i]
+        if new_counterpart then
+          local buf_line = vim.api.nvim_buf_get_lines(bufnr, lnum, lnum + 1, false)[1] or ""
+          local min_len = math.min(#buf_line, #new_counterpart)
+          local prefix_end = 0
+          for ci = 1, min_len do
+            if buf_line:sub(ci, ci) == new_counterpart:sub(ci, ci) then
+              prefix_end = ci
+            else
+              break
+            end
+          end
+          local suffix_start_buf = #buf_line + 1
+          for ci = 0, min_len - prefix_end - 1 do
+            if
+              buf_line:sub(#buf_line - ci, #buf_line - ci)
+              == new_counterpart:sub(#new_counterpart - ci, #new_counterpart - ci)
+            then
+              suffix_start_buf = #buf_line - ci
+            else
+              break
+            end
+          end
+          if prefix_end < suffix_start_buf - 1 then
+            local emph_id = vim.api.nvim_buf_set_extmark(bufnr, ns, lnum, prefix_end, {
+              end_col = suffix_start_buf - 1,
+              hl_group = "McpReviewDelEmph",
+            })
+            table.insert(extmark_ids, emph_id)
+          end
+        end
+      end
+
+      if #hunk.new_lines > 0 then
+        local virt = {}
+        for ni, line in ipairs(hunk.new_lines) do
+          local old_counterpart = hunk.old_lines[ni]
+          local chunks = intra_line_chunks(line, old_counterpart, "McpReviewAdd", "McpReviewAddEmph")
+          table.insert(virt, chunks)
+        end
+        local anchor = start_line + hunk.old_start + #hunk.old_lines - 3
+        if #hunk.old_lines == 0 then
+          anchor = start_line + hunk.old_start - 2
+        end
+        anchor = math.max(0, math.min(anchor, max_row))
+        local id = vim.api.nvim_buf_set_extmark(bufnr, ns, anchor, 0, {
+          virt_lines = virt,
+        })
+        table.insert(extmark_ids, id)
+      end
+    end
+  end
+
+  if footer_text then
+    local last_old_line = start_line + #old_lines - 2
+    local footer_line = math.max(0, math.min(last_old_line + 1, max_row))
+    local footer_id = vim.api.nvim_buf_set_extmark(bufnr, ns, footer_line, 0, {
+      virt_lines = { { { footer_text, "McpReviewInfo" } } },
+      virt_lines_above = true,
+    })
+    table.insert(extmark_ids, footer_id)
+  end
+
+  return extmark_ids
+end
+
+--- Display a live non-blocking inline diff preview in `bufnr` (e.g. while a
+--- client-side MRTR elicitation prompt is awaiting approval). Cleared via
+--- `clear_preview(bufnr)` when the decision arrives.
+function M.show_preview(bufnr, start_line, old_lines, new_lines)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+  render_diff_extmarks(
+    bufnr,
+    start_line,
+    old_lines,
+    new_lines,
+    "MCP Proposed Edit",
+    "─── awaiting approval ───"
+  )
+end
+
+--- Clear any live diff preview extmarks from `bufnr`.
+function M.clear_preview(bufnr)
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+  end
+end
+
 function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progress_fn)
   vim.api.nvim_set_current_buf(bufnr)
   vim.api.nvim_win_set_cursor(0, { start_line, 0 })

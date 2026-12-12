@@ -61,6 +61,7 @@ registry.register("edit_file", {
   },
   async = true,
   description = "Edit a file via its Neovim buffer by finding an exact string match and replacing it. "
+    .. "May pause for user diff approval when `config.review_edits = true` (default); if rejected, ask the user or propose a revised edit. "
     .. "Saves to disk automatically when backed by a file (or updates in-memory for unsaved buffers unless save=true). "
     .. "The 'old_string' must appear exactly once. Always read_file first to see current buffer content.",
   inputSchema = {
@@ -134,13 +135,15 @@ registry.register("edit_file", {
 
   local client_decision, client_reason = review.decision_from_responses(ctx and ctx.input_responses, "review")
   if client_decision then
+    review.clear_preview(bufnr)
     if client_decision == "accept" then
       resolve(apply_edit())
     else
-      local msg = "Edit rejected by user."
+      local msg = string.format("Edit to %s at line %d rejected by user.", rel_path, plan.start_line)
       if client_reason then
-        msg = msg .. " Reason: " .. client_reason
+        msg = msg .. " Reason: " .. client_reason .. "."
       end
+      msg = msg .. " Ask the user how to proceed or propose a revised edit."
       resolve(msg, true)
     end
     return
@@ -148,6 +151,7 @@ registry.register("edit_file", {
 
   if review.review_via_client(ctx) then
     util.show_buffer_in_code_window(bufnr, plan.start_line, 0, { focus = false })
+    review.show_preview(bufnr, plan.start_line, plan.old_slice, plan.new_slice)
     vim.notify("MCP: edit awaiting client approval — " .. rel_path, vim.log.levels.INFO)
     require("agent-nvim.mcp.mrtr").request(ctx, {
       review = review.approval_request(
@@ -164,10 +168,11 @@ registry.register("edit_file", {
     if decision == "accept" then
       resolve(apply_edit())
     elseif decision == "reject" then
-      local msg = "Edit rejected by user."
+      local msg = string.format("Edit to %s at line %d rejected by user.", rel_path, plan.start_line)
       if reason then
-        msg = msg .. " Reason: " .. reason
+        msg = msg .. " Reason: " .. reason .. "."
       end
+      msg = msg .. " Ask the user how to proceed or propose a revised edit."
       resolve(msg, true)
     elseif decision == "edit" then
       apply_edit()
@@ -211,7 +216,7 @@ registry.register("write_file", {
   },
   async = true,
   description = "Create or overwrite a file (and its Neovim buffer) with the given content. "
-    .. "The file is saved to disk immediately. "
+    .. "Overwriting an existing file may pause for user diff approval when `config.review_edits = true` (brand-new files write directly unless `config.review_new_files = true`). "
     .. "Use this for new files or complete rewrites. For partial edits, use edit_file instead.",
   inputSchema = {
     type = "object",
@@ -251,7 +256,7 @@ registry.register("write_file", {
     return string.format("Written %s (%d lines)", rel_path, #new_lines)
   end
 
-  if config.review_edits == false or is_new then
+  if config.review_edits == false or (is_new and not config.review_new_files) then
     resolve(apply_write())
     return
   end
@@ -261,13 +266,15 @@ registry.register("write_file", {
 
   local client_decision, client_reason = review.decision_from_responses(ctx and ctx.input_responses, "review")
   if client_decision then
+    review.clear_preview(bufnr)
     if client_decision == "accept" then
       resolve(apply_write())
     else
-      local msg = "Write rejected by user."
+      local msg = string.format("Write to %s rejected by user.", rel_path)
       if client_reason then
-        msg = msg .. " Reason: " .. client_reason
+        msg = msg .. " Reason: " .. client_reason .. "."
       end
+      msg = msg .. " Ask the user how to proceed or propose a revised change."
       resolve(msg, true)
     end
     return
@@ -275,6 +282,7 @@ registry.register("write_file", {
 
   if review.review_via_client(ctx) then
     util.show_buffer_in_code_window(bufnr, 1, 0, { focus = false })
+    review.show_preview(bufnr, 1, old_lines, new_lines)
     vim.notify("MCP: write awaiting client approval — " .. rel_path, vim.log.levels.INFO)
     require("agent-nvim.mcp.mrtr").request(ctx, {
       review = review.approval_request(
@@ -290,10 +298,11 @@ registry.register("write_file", {
     if decision == "accept" then
       resolve(apply_write())
     elseif decision == "reject" then
-      local msg = "Write rejected by user."
+      local msg = string.format("Write to %s rejected by user.", rel_path)
       if reason then
-        msg = msg .. " Reason: " .. reason
+        msg = msg .. " Reason: " .. reason .. "."
       end
+      msg = msg .. " Ask the user how to proceed or propose a revised change."
       resolve(msg, true)
     elseif decision == "edit" then
       apply_write()

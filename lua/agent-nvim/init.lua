@@ -10,6 +10,9 @@ M.config = {
   auto_start = true,
   allow_code_execution = true,
   review_edits = true,
+  -- When true (alongside review_edits = true), also prompt before creating
+  -- brand-new files with write_file. Default false (only existing files diff).
+  review_new_files = false,
   log_level = "info",
   -- MCP protocol eras. Legacy revisions (2025-11-25 and older) handshake with
   -- `initialize` and are served per HTTP session. The 2026-07-28 revision is
