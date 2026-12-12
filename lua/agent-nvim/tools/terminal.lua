@@ -2,6 +2,92 @@ local registry = require("agent-nvim.mcp.registry")
 local util = require("agent-nvim.util")
 local format = require("agent-nvim.tools.format")
 
+local term_status_group = vim.api.nvim_create_augroup("agent_nvim_term_status", { clear = true })
+vim.api.nvim_create_autocmd("TermClose", {
+  group = term_status_group,
+  callback = function(ev)
+    if ev.buf and vim.api.nvim_buf_is_valid(ev.buf) then
+      local status = vim.v.event and vim.v.event.status
+      vim.b[ev.buf].agent_nvim_term_exited = true
+      if type(status) == "number" then
+        vim.b[ev.buf].agent_nvim_term_exit_code = status
+      end
+    end
+  end,
+})
+
+local function terminal_exit_status(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return true, nil
+  end
+  if vim.b[bufnr].agent_nvim_term_exited then
+    return true, vim.b[bufnr].agent_nvim_term_exit_code
+  end
+  local chan = vim.bo[bufnr].channel
+  if not chan or chan == 0 then
+    return true, nil
+  end
+  local ok, res = pcall(vim.fn.jobwait, { chan }, 0)
+  if ok and type(res) == "table" and res[1] ~= nil then
+    if res[1] == -1 then
+      return false, nil
+    elseif res[1] == -3 then
+      return true, vim.b[bufnr].agent_nvim_term_exit_code
+    else
+      vim.b[bufnr].agent_nvim_term_exited = true
+      vim.b[bufnr].agent_nvim_term_exit_code = res[1]
+      return true, res[1]
+    end
+  end
+  return false, nil
+end
+
+local function format_terminal_tail(bufnr, max_lines, verbose, status_note)
+  local exited, code = terminal_exit_status(bufnr)
+  local state_tag = exited and (code ~= nil and ("exited " .. tostring(code)) or "exited") or "running"
+  if status_note and status_note ~= "" then
+    state_tag = state_tag .. ", " .. status_note
+  end
+
+  local all = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local last_nonblank = #all
+  while last_nonblank > 0 and all[last_nonblank]:match("^%s*$") do
+    last_nonblank = last_nonblank - 1
+  end
+  if last_nonblank == 0 then
+    return string.format("Terminal buf #%d [%s] (empty)", bufnr, state_tag)
+  end
+
+  if verbose then
+    local slice = vim.list_slice(all, 1, last_nonblank)
+    return string.format(
+      "Terminal buf #%d [%s] (1-%d of %d):\n%s",
+      bufnr,
+      state_tag,
+      last_nonblank,
+      last_nonblank,
+      table.concat(slice, "\n")
+    )
+  end
+
+  local count = math.max(1, max_lines or 50)
+  local start_idx = math.max(1, last_nonblank - count + 1)
+  local out = {
+    string.format(
+      "Terminal buf #%d [%s] (lines %d-%d of %d):",
+      bufnr,
+      state_tag,
+      start_idx,
+      last_nonblank,
+      last_nonblank
+    ),
+  }
+  for i = start_idx, last_nonblank do
+    table.insert(out, format.clip_line(all[i], 300, false))
+  end
+  return table.concat(out, "\n")
+end
+
 local function has_nvchad_term()
   local ok, term = pcall(require, "nvchad.term")
   if ok then
@@ -188,7 +274,7 @@ registry.register("terminal_read", {
     readOnlyHint = true,
     openWorldHint = false,
   },
-  description = "Read recent non-empty scrollback lines from a Neovim terminal buffer (default last 50 lines; pass lines or verbose=true for more).",
+  description = "Read recent non-empty scrollback lines and running/exit status from a Neovim terminal buffer (default last 50 lines; pass lines or verbose=true for more).",
   inputSchema = {
     type = "object",
     properties = {
@@ -216,32 +302,120 @@ registry.register("terminal_read", {
     error("Buffer #" .. tostring(bufnr) .. " is not a terminal buffer")
   end
 
-  local all = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  -- Terminal buffers often end with screen-height blank padding lines; strip them.
-  local last_nonblank = #all
-  while last_nonblank > 0 and all[last_nonblank]:match("^%s*$") do
-    last_nonblank = last_nonblank - 1
+  return format_terminal_tail(bufnr, args.lines, args.verbose == true)
+end)
+
+registry.register("terminal_wait", {
+  annotations = {
+    title = "Wait for Terminal",
+    readOnlyHint = true,
+    openWorldHint = false,
+  },
+  async = true,
+  description = "Wait for a Neovim terminal buffer to exit, match a substring pattern, or become idle (no new output for idle_ms), returning its exit status and recent output without manual sleep/polling.",
+  inputSchema = {
+    type = "object",
+    properties = {
+      buffer = {
+        type = "integer",
+        description = "Buffer number of the terminal",
+      },
+      pattern = {
+        type = "string",
+        description = "Optional substring to wait for in the terminal output (resolves as soon as it appears).",
+      },
+      idle_ms = {
+        type = "integer",
+        description = "Optional idle quiet period in milliseconds (resolves once output stops changing for this long).",
+      },
+      timeout = {
+        type = "integer",
+        description = "Maximum wait time in milliseconds. Default: 30000 (30 seconds).",
+      },
+      lines = {
+        type = "integer",
+        description = "Number of recent lines to return once complete. Default: 50.",
+      },
+    },
+    required = { "buffer" },
+  },
+}, function(args, resolve)
+  local bufnr = args.buffer
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    error("Invalid terminal buffer")
   end
-  if last_nonblank == 0 then
-    return string.format("Terminal buf #%d (empty)", bufnr)
+  if vim.bo[bufnr].buftype ~= "terminal" then
+    error("Buffer #" .. tostring(bufnr) .. " is not a terminal buffer")
   end
 
-  if args.verbose then
-    local slice = vim.list_slice(all, 1, last_nonblank)
-    return string.format(
-      "Terminal buf #%d (1-%d of %d):\n%s",
-      bufnr,
-      last_nonblank,
-      last_nonblank,
-      table.concat(slice, "\n")
-    )
+  local uv = vim.uv or vim.loop
+  local timeout_ms = args.timeout or 30000
+  local idle_ms = args.idle_ms
+  local pattern = args.pattern
+  local start_ms = uv.now()
+  local last_change_ms = start_ms
+  local last_snapshot = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+
+  local timer = uv.new_timer()
+  local finished = false
+
+  local function finish(note)
+    if finished then
+      return
+    end
+    finished = true
+    if timer then
+      pcall(timer.stop, timer)
+      pcall(timer.close, timer)
+      timer = nil
+    end
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      resolve("Terminal buffer #" .. tostring(bufnr) .. " was closed")
+      return
+    end
+    resolve(format_terminal_tail(bufnr, args.lines, false, note))
   end
 
-  local count = math.max(1, args.lines or 50)
-  local start_idx = math.max(1, last_nonblank - count + 1)
-  local out = { string.format("Terminal buf #%d (lines %d-%d of %d):", bufnr, start_idx, last_nonblank, last_nonblank) }
-  for i = start_idx, last_nonblank do
-    table.insert(out, format.clip_line(all[i], 300, false))
+  local function poll()
+    if finished then
+      return
+    end
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      finish("closed")
+      return
+    end
+
+    local now = uv.now()
+    local cur_snapshot = table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "\n")
+    if cur_snapshot ~= last_snapshot then
+      last_snapshot = cur_snapshot
+      last_change_ms = now
+    end
+
+    if pattern and pattern ~= "" and cur_snapshot:find(pattern, 1, true) then
+      finish("matched pattern")
+      return
+    end
+
+    local exited = terminal_exit_status(bufnr)
+    if exited then
+      finish(nil)
+      return
+    end
+
+    if idle_ms and idle_ms > 0 and (now - last_change_ms) >= idle_ms then
+      finish(string.format("idle %dms", idle_ms))
+      return
+    end
+
+    if (now - start_ms) >= timeout_ms then
+      finish(string.format("timeout after %dms", timeout_ms))
+      return
+    end
   end
-  return table.concat(out, "\n")
+
+  poll()
+  if not finished and timer then
+    timer:start(100, 100, vim.schedule_wrap(poll))
+  end
 end)

@@ -123,9 +123,20 @@ def run(client, check):
     term_opened = call_tool(client, "terminal_open", {"command": "printf 'alpha_line\\nbeta_line\\n'"}, id=15)
     check.check("terminal_open returns concise summary", "Opened terminal buf #" in term_opened, term_opened)
     term_buf = int(term_opened.split("#")[1].split()[0])
-    time.sleep(0.3)
-    term_read = call_tool(client, "terminal_read", {"buffer": term_buf}, id=16)
-    check.check("terminal_read reads terminal scrollback lines", "alpha_line" in term_read and "beta_line" in term_read, term_read)
+    term_wait = call_tool(client, "terminal_wait", {"buffer": term_buf, "timeout": 5000}, id=16)
+    check.check("terminal_wait waits for exit and returns exit status + lines", "[exited 0]" in term_wait and "alpha_line" in term_wait and "beta_line" in term_wait, term_wait)
+    term_read = call_tool(client, "terminal_read", {"buffer": term_buf}, id=17)
+    check.check("terminal_read includes exit status", "[exited 0]" in term_read and "beta_line" in term_read, term_read)
+
+    check.section("6. search regex very-magic default & lsp_goto_definition whitespace hint")
+    regex_path = os.path.join(WORKSPACE, "regex_demo.rs")
+    with open(regex_path, "w") as fh:
+        fh.write("fn alpha() {}\nfn beta() {}\n    fn gamma() {}\n")
+    rx_out = call_tool(client, "search", {"file": "regex_demo.rs", "pattern": "fn (alpha|gamma)", "regex": True}, id=18)
+    check.check("search regex=true defaults to very-magic so | and () work", "1: fn alpha()" in rx_out and "3: fn gamma()" in rx_out and "beta" not in rx_out, rx_out)
+
+    def_hint = call_tool(client, "lsp_goto_definition", {"path": "regex_demo.rs", "line": 3, "column": 1}, id=19)
+    check.check("lsp_goto_definition on whitespace hints nearby symbols", "No symbol at regex_demo.rs:3:1" in def_hint and "'fn' at col 5" in def_hint, def_hint)
 
 
 if __name__ == "__main__":

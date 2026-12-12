@@ -99,17 +99,23 @@ registry.register("search", {
     openWorldHint = false,
   },
   description = "Search for text in the active code buffer (or specified buffer/file) and return matching lines. "
+    .. "Literal match by default. With regex=true, defaults to Vim very-magic (\\v) so PCRE-style |, (), +, ? work without backslashes; pass flavor='vim' for classic Vim regex. "
     .. "Condensed and capped at `search_limit` by default.",
   inputSchema = {
     type = "object",
     properties = {
       pattern = {
         type = "string",
-        description = "Text to search for (literal match by default)",
+        description = "Text or regex pattern to search for",
       },
       regex = {
         type = "boolean",
-        description = "Treat pattern as a vim regex. Default: false (literal match).",
+        description = "Treat pattern as regex (uses very-magic \\v by default so | and () work). Default: false (literal match).",
+      },
+      flavor = {
+        type = "string",
+        enum = { "very_magic", "vim" },
+        description = "Regex flavor when regex=true: 'very_magic' (default, PCRE-like |, (), +) or 'vim' (classic Vim regex).",
       },
       ignore_case = {
         type = "boolean",
@@ -155,6 +161,8 @@ registry.register("search", {
 
   if not use_regex then
     pattern = vim.fn.escape(pattern, "\\/.*$^~[]")
+  elseif args.flavor ~= "vim" and not pattern:match("^\\[vVmM]") then
+    pattern = "\\v" .. pattern
   end
 
   if ignore_case then

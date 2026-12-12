@@ -137,6 +137,113 @@ registry.register("lsp_get_clients", {
   return table.concat(lines, "\n")
 end)
 
+local function is_ident_char(ch)
+  return ch ~= nil and ch ~= "" and ch:match("[%w_]") ~= nil
+end
+
+--- Inspect `line_text` around 0-indexed `col`. Returns:
+---   on_ident (bool), snap_col_0idx (int|nil, if an identifier is within 2 cols),
+---   nearby_hints (string[] like "'foo' at col 12")
+local function inspect_position(line_text, col_0idx)
+  local col1 = col_0idx + 1
+  local ch = line_text:sub(col1, col1)
+  if is_ident_char(ch) then
+    return true, nil, {}
+  end
+
+  local idents = {}
+  local pos = 1
+  while true do
+    local s, e = line_text:find("[%w_]+", pos)
+    if not s then
+      break
+    end
+    local dist = 0
+    if col1 < s then
+      dist = s - col1
+    elseif col1 > e then
+      dist = col1 - e
+    end
+    table.insert(idents, { name = line_text:sub(s, e), start1 = s, dist = dist })
+    pos = e + 1
+  end
+
+  table.sort(idents, function(a, b)
+    if a.dist ~= b.dist then
+      return a.dist < b.dist
+    end
+    return a.start1 < b.start1
+  end)
+
+  local snap = nil
+  if idents[1] and idents[1].dist <= 2 then
+    snap = idents[1].start1 - 1
+  end
+
+  local hints = {}
+  for i = 1, math.min(#idents, 3) do
+    table.insert(hints, string.format("'%s' at col %d", idents[i].name, idents[i].start1))
+  end
+  return false, snap, hints
+end
+
+local function collect_definition_locations(results)
+  local locations = {}
+  for _, server_result in pairs(results or {}) do
+    if server_result.result then
+      local items = server_result.result
+      if items.uri or items.targetUri then
+        items = { items }
+      end
+      for _, item in ipairs(items) do
+        local uri = item.uri or item.targetUri
+        local range = item.range or item.targetSelectionRange
+        if uri and range then
+          local fname = vim.uri_to_fname(uri)
+          table.insert(locations, {
+            file = buffer_io.rel_path(fname),
+            abs_file = fname,
+            line = range.start.line + 1,
+            column = range.start.character + 1,
+          })
+        end
+      end
+    end
+  end
+  return locations
+end
+
+local function read_preceding_doc_comments(bufnr, def_line_1idx)
+  if not bufnr or not vim.api.nvim_buf_is_loaded(bufnr) or not def_line_1idx or def_line_1idx <= 1 then
+    return nil
+  end
+  local start_row = math.max(0, def_line_1idx - 16)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, start_row, def_line_1idx - 1, false)
+  local docs = {}
+  for i = #lines, 1, -1 do
+    local t = vim.trim(lines[i])
+    if
+      t:match("^///")
+      or t:match("^%-%-%-")
+      or t:match("^//!")
+      or t:match("^%s*%*")
+      or t:match("^/%*%*")
+      or t:match("^#")
+    then
+      table.insert(docs, 1, lines[i])
+    elseif t == "" and #docs == 0 then
+      -- allow 1 blank line immediately above if needed? Stop on blank to stay precise.
+      break
+    else
+      break
+    end
+  end
+  if #docs == 0 then
+    return nil
+  end
+  return table.concat(docs, "\n")
+end
+
 registry.register("lsp_goto_definition", {
   annotations = {
     title = "Go to Definition",
@@ -145,7 +252,7 @@ registry.register("lsp_goto_definition", {
     idempotentHint = true,
     openWorldHint = false,
   },
-  description = "Go to the definition of the symbol under the cursor or at a given position",
+  description = "Go to the definition of the symbol under the cursor or at a given position. Auto-snaps to an identifier within 2 columns and hints nearby symbols when on whitespace.",
   inputSchema = {
     type = "object",
     properties = {
@@ -169,38 +276,32 @@ registry.register("lsp_goto_definition", {
   },
 }, function(args)
   local bufnr, line, col = resolve_lsp_target(args)
+  local line_text = vim.api.nvim_buf_get_lines(bufnr, math.max(0, line - 1), math.max(1, line), false)[1] or ""
+  local on_ident, snap_col, nearby_hints = inspect_position(line_text, col)
+
   local params = make_position_params(bufnr, line, col)
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/definition", params, 5000)
+  local locations = collect_definition_locations(results)
 
-  if not results then
-    return "No definition found (no LSP response)"
-  end
-
-  local locations = {}
-  for _, server_result in pairs(results) do
-    if server_result.result then
-      local items = server_result.result
-      if items.uri or items.targetUri then
-        items = { items }
-      end
-      for _, item in ipairs(items) do
-        local uri = item.uri or item.targetUri
-        local range = item.range or item.targetSelectionRange
-        if uri and range then
-          local fname = vim.uri_to_fname(uri)
-          table.insert(locations, {
-            file = buffer_io.rel_path(fname),
-            abs_file = fname,
-            line = range.start.line + 1,
-            column = range.start.character + 1,
-          })
-        end
-      end
-    end
+  if #locations == 0 and snap_col ~= nil then
+    local snap_params = make_position_params(bufnr, line, snap_col)
+    results = vim.lsp.buf_request_sync(bufnr, "textDocument/definition", snap_params, 5000)
+    locations = collect_definition_locations(results)
   end
 
   if #locations == 0 then
-    return "No definition found"
+    local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(bufnr))
+    if not on_ident then
+      local ch = line_text:sub(col + 1, col + 1)
+      local char_desc = ch == "" and "end-of-line" or string.format("'%s'", ch)
+      local hint = #nearby_hints > 0 and ("; nearby symbols on L" .. line .. ": " .. table.concat(nearby_hints, ", "))
+        or ""
+      return string.format("No symbol at %s:%d:%d (on %s%s)", rel, line, col + 1, char_desc, hint)
+    end
+    if not results then
+      return "No definition found (no LSP response)"
+    end
+    return string.format("No definition found at %s:%d:%d", rel, line, col + 1)
   end
 
   local first_buf = buffer_io.ensure_buffer(locations[1].abs_file, { display_path = locations[1].file })
@@ -377,8 +478,38 @@ registry.register("lsp_hover", {
     return "No hover info available"
   end
 
-  local lines = vim.split(vim.trim(text), "\n", { plain = true })
-  return format.join_capped(lines, {
+  -- Strip markdown fence wrappers so hover reads cleanly in tool cards and
+  -- plain text output, collapsing redundant blank lines.
+  local cleaned = {}
+  local prev_blank = false
+  for _, l in ipairs(vim.split(vim.trim(text), "\n", { plain = true })) do
+    if not l:match("^%s*```") then
+      local is_blank = l:match("^%s*$") ~= nil
+      if not (is_blank and prev_blank) then
+        table.insert(cleaned, l)
+      end
+      prev_blank = is_blank
+    end
+  end
+
+  -- If the LSP hover only returned a short signature/size (e.g. rust-analyzer
+  -- omitting doc prose), append preceding doc-comment lines from its definition.
+  if #cleaned <= 4 then
+    local def_res = vim.lsp.buf_request_sync(bufnr, "textDocument/definition", params, 1500)
+    local locs = collect_definition_locations(def_res)
+    if locs[1] then
+      local def_buf = buffer_io.ensure_buffer(locs[1].abs_file, { display_path = locs[1].file })
+      local doc_block = read_preceding_doc_comments(def_buf, locs[1].line)
+      if doc_block then
+        table.insert(cleaned, "---")
+        for _, dl in ipairs(vim.split(doc_block, "\n", { plain = true })) do
+          table.insert(cleaned, dl)
+        end
+      end
+    end
+  end
+
+  return format.join_capped(cleaned, {
     default_limit = format.cfg().hover_max_lines,
     verbose = args.verbose == true,
     hint = "pass verbose=true for full hover docs",
