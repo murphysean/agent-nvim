@@ -159,6 +159,8 @@ Opening `:AcpChat` (`<leader>aa`) leverages your existing workspace rather than 
 | `<CR>` | Jump to file (`path:line:col`, markdown link, or tool card) or function/symbol under cursor (`<C-o>` returns to chat) |
 | `gf` / `gF` | Jump to file (`path:line:col`) under cursor |
 | `gd` | Jump to function/method/type definition under cursor (via LSP `workspace/symbol` + workspace definition fallback) |
+| `za` / `zo` / `zc` | Toggle / open / close the full tool output (or diff) for the tool result under cursor |
+| `zR` / `zM` | Expand / collapse all tool outputs in the transcript |
 | `i` / `a` | Focus the bottom terminal prompt composer in Terminal mode |
 | `]b` / `[b` | Jump to next / previous block (message, tool card, status) |
 | `q` | Hide the chat composer and restore your code buffer (session & listed chat tab stay alive) |
@@ -353,6 +355,7 @@ require("agent-nvim").setup({
   chat_input_height = 6, -- height of the bottom terminal composer split (fallback when nvchad.term is absent)
   tools = {
     buflisted = true,       -- list auto-opened buffers in bufferline / :ls
+    dedicated_tab = false,  -- open agent file splits in a separate tab when no code window exists
     read_limit = 100,       -- default lines returned by read_file / buffer_get_content
     list_limit = 100,       -- default entries returned by list_files
     search_limit = 50,      -- default matches for search, diagnostics, references, symbols, keymaps
@@ -366,7 +369,8 @@ require("agent-nvim").setup({
     live_markdown = true,   -- re-highlight while streaming
     emoji = false,          -- prefix lines with icons
     tool_cards = true,        -- ruled cards with ▸ / ◂ arrows per batch
-    tool_preview_lines = 3,   -- result lines shown inside a card
+    tool_preview_lines = 3,   -- preview lines shown when fold_tool_output = false
+    fold_tool_output = true,  -- collapse tool results to 1 line by default (za/zR/zM to expand)
     card_arrows = true,     -- show the ▸ / ◂ direction arrows
     rule_width = 40,        -- rule length, in characters
     rule_indent = 2,        -- indent before each rule

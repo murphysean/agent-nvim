@@ -38,7 +38,8 @@ an agent process and gives it access back to Neovim's MCP tools.
       port = 0,                     -- 0 = kernel picks free port
       auto_start = true,            -- Start server on launch
       allow_code_execution = true,  -- Enable lua_exec, run, etc.
-      review_edits = true,          -- Diff review before applying edits
+      review_edits = true,          -- Diff review before applying edits to existing files
+      review_new_files = false,     -- Also prompt before creating brand-new files
       review_via_client = true,     -- 2026-07-28 clients that declare
                                     -- `elicitation` approve edits over MRTR
       protocol_2026 = true,         -- Serve the stateless 2026-07-28 era too
@@ -54,6 +55,7 @@ an agent process and gives it access back to Neovim's MCP tools.
       chat_input_height = 6,        -- Bottom terminal composer height
       tools = {
         buflisted = true,           -- List auto-opened buffers in :ls/tabufline
+        dedicated_tab = false,      -- Open agent file splits in a separate tab when no code window exists
         read_limit = 100,           -- Default lines per read_file call
         list_limit = 100,           -- Default entries per list_files call
         search_limit = 50,          -- Default matches for search/LSP/diagnostics
@@ -134,6 +136,8 @@ TRANSCRIPT KEYBINDINGS (normal mode):~
     <CR>        Goto file:line:col or function/symbol under cursor (<C-o> back)
     gf / gF     Goto file:line:col under cursor
     gd          Goto function/symbol definition (LSP workspace/symbol + search)
+    za / zo/zc  Toggle / expand / collapse tool result output under cursor
+    zR / zM     Expand / collapse all tool result outputs in transcript
     i / a       Focus the bottom terminal prompt composer
     ]b / [b     Jump to next / previous block (message, tool card, status)
     q           Hide composer and restore code buffer
@@ -326,7 +330,7 @@ LSP:          lsp_get_clients, lsp_goto_definition, lsp_references, lsp_hover,
               lsp_symbols, lsp_workspace_symbols, lsp_rename, lsp_code_actions
 Quickfix:     quickfix_set, quickfix_get, loclist_set
 Windows:      window_list, window_split, window_close, tab_list
-Terminal:     terminal_open, terminal_send, terminal_read
+Terminal:     terminal_open, terminal_send, terminal_read, terminal_wait
 Commands:     nvim_exec, nvim_eval, lua_exec, keymap_list, user_command_list,
               option_get, option_set, nvim_info, notify
 
