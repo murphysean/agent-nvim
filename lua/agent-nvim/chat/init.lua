@@ -1,5 +1,5 @@
 --- Chat orchestration: spawn an ACP session, render its events into a
---- chat buffer, route user prompts to the session.
+--- chat buffer, manage prompt queueing and mid-turn steering.
 
 local sessions = require("agent-nvim.chat.sessions")
 local ui = require("agent-nvim.chat.ui")
@@ -21,6 +21,91 @@ local function default_spawn()
   }
 end
 
+local function notify_composer_state(chat)
+  local ok, input = pcall(require, "agent-nvim.chat.input")
+  if ok and input and input.on_chat_state then
+    pcall(input.on_chat_state, chat)
+  end
+end
+
+local drain_queue
+
+local function start_turn(chat, item)
+  if not chat or not chat.session then
+    return
+  end
+  local text = item.text
+  chat.manual_cancel = false
+  chat.steering_cancel = false
+  chat.queue_paused = false
+  chat.needs_sep = true
+
+  ui.render_queue(chat)
+  ui.append_user_prompt(chat, text, { mode = item.mode })
+  notify_composer_state(chat)
+
+  chat.session:prompt({ { type = "text", text = text } }, function(err, stop_reason)
+    vim.schedule(function()
+      local was_manual_cancel = chat.manual_cancel
+      local was_steering = chat.steering_cancel
+      chat.manual_cancel = false
+      chat.steering_cancel = false
+
+      if err then
+        ui.append_status(chat, "turn error: " .. (err.message or vim.inspect(err)))
+      elseif was_steering and stop_reason == "cancelled" then
+        ui.append_status(chat, "[turn interrupted for steering]")
+      else
+        ui.append_status(chat, "[turn end: " .. tostring(stop_reason) .. "]")
+      end
+
+      ui.end_turn(chat)
+      chat.needs_sep = true
+
+      if was_manual_cancel and #(chat.pending_queue or {}) > 0 then
+        chat.queue_paused = true
+        ui.append_status(
+          chat,
+          string.format(
+            "[%d queued prompt(s) paused after cancel — send a prompt or /resume to continue, /clear-queue to drop]",
+            #chat.pending_queue
+          )
+        )
+        ui.render_queue(chat)
+        notify_composer_state(chat)
+        return
+      end
+
+      drain_queue(chat)
+    end)
+  end)
+end
+
+drain_queue = function(chat)
+  if not chat or not chat.session then
+    return
+  end
+  if chat.queue_paused then
+    ui.render_queue(chat)
+    notify_composer_state(chat)
+    return
+  end
+  if not chat.session:is_ready() or chat.session:is_busy() then
+    ui.render_queue(chat)
+    notify_composer_state(chat)
+    return
+  end
+  local queue = chat.pending_queue or {}
+  if #queue == 0 then
+    ui.render_queue(chat)
+    notify_composer_state(chat)
+    return
+  end
+
+  local next_item = table.remove(queue, 1)
+  start_turn(chat, next_item)
+end
+
 local function on_status(chat, state, info)
   vim.schedule(function()
     if state == "connecting" then
@@ -30,6 +115,7 @@ local function on_status(chat, state, info)
     elseif state == "ready" then
       ui.append_status(chat, "session ready (id=" .. tostring(info and info.sessionId or "?") .. ")")
       ui.focus_prompt()
+      drain_queue(chat)
     elseif state == "error" then
       ui.append_status(chat, "error: " .. vim.inspect(info))
     elseif state == "exited" then
@@ -37,20 +123,29 @@ local function on_status(chat, state, info)
     elseif state == "warning" then
       ui.append_status(chat, "warning: " .. tostring(info))
     end
+    notify_composer_state(chat)
   end)
 end
 
 local function on_update(chat, params)
   vim.schedule(function()
+    -- Temporarily hide the bottom queue preview while appending streamed text
+    -- so new chunks always appear above the pending-queue footer.
+    local had_queue = chat.pending_queue and #chat.pending_queue > 0
+    if had_queue then
+      local saved = chat.pending_queue
+      chat.pending_queue = {}
+      ui.render_queue(chat)
+      chat.pending_queue = saved
+    end
+
     local update = params and params.update or {}
     local kind = update.sessionUpdate
     if kind == "agent_thought_chunk" then
-      -- Thinking/reasoning is hidden by default for a terse chat.
-      if not ui.opts(chat).show_thinking then
-        return
+      if ui.opts(chat).show_thinking then
+        local text = update.content and update.content.text or ""
+        ui.stream_text(chat, kind, text, update.messageId)
       end
-      local text = update.content and update.content.text or ""
-      ui.stream_text(chat, kind, text, update.messageId)
     elseif kind == "agent_message_chunk" then
       local text = update.content and update.content.text or ""
       ui.stream_text(chat, kind, text, update.messageId)
@@ -62,10 +157,10 @@ local function on_update(chat, params)
       ui.render_plan(chat, update.entries or {})
     elseif kind == "current_mode_update" then
       ui.append_status(chat, "mode: " .. tostring(update.currentModeId))
-    elseif kind == "usage_update" then
-      -- Optional: surface tokens/cost in winbar later.
-    elseif kind == "available_commands_update" then
-      -- Ignored for v1.
+    end
+
+    if had_queue then
+      ui.render_queue(chat)
     end
   end)
 end
@@ -78,7 +173,9 @@ local function on_permission(chat, params, respond)
 end
 
 --- Create a fresh chat (its own buffer + ACP session) and make it active.
-function M.new()
+--- opts.spawn — optional custom spawn table (used by tests or custom agents).
+function M.new(opts)
+  opts = opts or {}
   local plugin = require("agent-nvim")
   local chat_id = sessions.new_id()
   local buf = ui.create_buffer(chat_id)
@@ -88,6 +185,10 @@ function M.new()
     session = nil,
     tool_lines = {},
     blocks = {},
+    pending_queue = {},
+    steering_cancel = false,
+    manual_cancel = false,
+    queue_paused = false,
   }
   sessions.add(chat)
 
@@ -116,12 +217,11 @@ function M.new()
     M.cancel()
   end, { buffer = buf, desc = "acp-chat: cancel turn" })
 
-  -- Build the ACP session.
   local sess = AcpSession.new({
-    spawn = default_spawn(),
-    cwd = vim.fn.getcwd(),
+    spawn = opts.spawn or default_spawn(),
+    cwd = opts.cwd or vim.fn.getcwd(),
     plugin_dir = plugin.plugin_dir(),
-    include_bridge = true,
+    include_bridge = opts.include_bridge ~= false,
     spawn_id = "chat-" .. chat_id,
     client_info = { name = "agent-nvim", version = plugin.version },
     on_status = function(state, info)
@@ -134,7 +234,6 @@ function M.new()
       on_permission(chat, params, respond)
     end,
     on_stderr = function(line)
-      -- Stash a few lines in the buffer for debugging; cap noise.
       if line:lower():match("error") or line:lower():match("panic") then
         vim.schedule(function()
           ui.append_status(chat, "[stderr] " .. line)
@@ -144,22 +243,121 @@ function M.new()
   })
   chat.session = sess
 
-  ui.show()
+  if opts.show ~= false then
+    ui.show()
+  end
 
   sess:start(function(err)
     if err then
       return
     end
     sess:create(function(_)
-      -- on_status("ready", ...) fires from the session module.
+      -- on_status("ready", ...) triggers drain_queue(chat).
     end)
   end)
 
   return chat
 end
 
---- Submit whatever is on the prompt line of the active chat.
-function M.submit()
+--- Send or queue a prompt text for `chat` (defaults to active chat).
+--- opts:
+---   chat  (Chat|nil)   target chat (default: active chat)
+---   steer (boolean)    if a turn is in flight, interrupt and steer immediately
+function M.send(text, opts)
+  opts = opts or {}
+  local chat = opts.chat or sessions.active()
+  if not chat or not chat.session then
+    return false
+  end
+  text = vim.trim(text or "")
+  if text == "" then
+    return false
+  end
+
+  chat.pending_queue = chat.pending_queue or {}
+  chat.queue_paused = false
+
+  -- Idle and ready: dispatch immediately (unless items are already waiting).
+  if chat.session:is_ready() and not chat.session:is_busy() and #chat.pending_queue == 0 then
+    start_turn(chat, { text = text, mode = opts.steer and "steer" or "normal" })
+    return true
+  end
+
+  if opts.steer then
+    -- Insert ahead of normal queued items (behind any earlier steering items).
+    local insert_idx = 1
+    while insert_idx <= #chat.pending_queue and chat.pending_queue[insert_idx].mode == "steer" do
+      insert_idx = insert_idx + 1
+    end
+    table.insert(chat.pending_queue, insert_idx, { text = text, mode = "steer" })
+    ui.render_queue(chat)
+    notify_composer_state(chat)
+
+    if chat.session:is_busy() and not chat.steering_cancel then
+      chat.steering_cancel = true
+      chat.manual_cancel = false
+      permission.cancel_for_chat(chat.id)
+      chat.session:cancel()
+    elseif chat.session:is_ready() and not chat.session:is_busy() then
+      drain_queue(chat)
+    end
+    return true
+  end
+
+  -- Queue mode (while streaming or while still initializing).
+  table.insert(chat.pending_queue, { text = text, mode = "queue" })
+  ui.render_queue(chat)
+  notify_composer_state(chat)
+  if chat.session:is_ready() and not chat.session:is_busy() then
+    drain_queue(chat)
+  end
+  return true
+end
+
+--- Interrupt any in-flight turn and immediately steer the agent with `text`.
+function M.steer(text, chat)
+  return M.send(text, { chat = chat, steer = true })
+end
+
+--- Resume a paused prompt queue (after a manual cancel).
+function M.resume_queue(chat)
+  chat = chat or sessions.active()
+  if not chat then
+    return
+  end
+  chat.queue_paused = false
+  drain_queue(chat)
+end
+
+--- Pop the most recently queued prompt. Returns its text or nil.
+function M.pop_queue(chat)
+  chat = chat or sessions.active()
+  if not chat or not chat.pending_queue or #chat.pending_queue == 0 then
+    return nil
+  end
+  local item = table.remove(chat.pending_queue)
+  ui.render_queue(chat)
+  notify_composer_state(chat)
+  return item and item.text or nil
+end
+
+--- Clear all pending queued prompts for `chat`. Returns number removed.
+function M.clear_queue(chat)
+  chat = chat or sessions.active()
+  if not chat or not chat.pending_queue then
+    return 0
+  end
+  local count = #chat.pending_queue
+  chat.pending_queue = {}
+  chat.queue_paused = false
+  ui.render_queue(chat)
+  notify_composer_state(chat)
+  return count
+end
+
+--- Submit whatever is on the legacy prompt line of the active chat.
+--- Routes through M.send() so submitting while busy queues instead of dropping!
+function M.submit(opts)
   local chat = sessions.active()
   if not chat or not chat.session then
     return
@@ -168,25 +366,8 @@ function M.submit()
   if not text or text == "" then
     return
   end
-  -- Drop out of insert mode.
   vim.cmd("stopinsert")
-  -- The history may already contain a prior turn; separate this one from it.
-  chat.needs_sep = true
-  ui.append_user_prompt(chat, text)
-  chat.session:prompt({ { type = "text", text = text } }, function(err, stop_reason)
-    vim.schedule(function()
-      if err then
-        ui.append_status(chat, "turn error: " .. (err.message or vim.inspect(err)))
-      else
-        ui.append_status(chat, "[turn end: " .. tostring(stop_reason) .. "]")
-      end
-      -- Close the turn's card so the next turn starts its own.
-      ui.end_turn(chat)
-      -- Keep the completed turn visually distinct from whatever comes next.
-      chat.needs_sep = true
-      ui.focus_prompt()
-    end)
-  end)
+  M.send(text, { chat = chat, steer = opts and opts.steer == true })
 end
 
 --- Open the chat window. If no chats exist yet, create the first one.
@@ -235,16 +416,23 @@ end
 function M.list()
   local out = {}
   for _, c in ipairs(sessions.list()) do
-    table.insert(out, string.format("[%s] state=%s", c.id, c.session and c.session:state() or "?"))
+    local busy = (c.session and c.session:is_busy()) and " (streaming)" or ""
+    local q = (c.pending_queue and #c.pending_queue > 0) and string.format(" queued=%d", #c.pending_queue) or ""
+    table.insert(out, string.format("[%s] state=%s%s%s", c.id, c.session and c.session:state() or "?", busy, q))
   end
   return table.concat(out, "\n")
 end
 
---- Cancel the in-flight turn of the active chat.
+--- Cancel the in-flight turn of the active chat (pausing any queued prompts).
 function M.cancel()
   local chat = sessions.active()
   if chat and chat.session then
-    chat.session:cancel()
+    if chat.session:is_busy() then
+      chat.manual_cancel = true
+      chat.steering_cancel = false
+      permission.cancel_for_chat(chat.id)
+      chat.session:cancel()
+    end
   end
 end
 
@@ -255,6 +443,10 @@ function M.close()
     return
   end
   permission.cancel_for_chat(chat.id)
+  local ok_in, input = pcall(require, "agent-nvim.chat.input")
+  if ok_in and input and input.destroy_for_chat then
+    pcall(input.destroy_for_chat, chat)
+  end
   if chat.session then
     pcall(function()
       chat.session:stop()
@@ -274,8 +466,10 @@ end
 
 function M.shutdown()
   permission.cancel_all()
-  -- Sync kill: VimLeavePre runs synchronously then nvim exits, so deferred
-  -- timers never fire. SIGTERM immediately and let the kernel reap.
+  local ok_in, input = pcall(require, "agent-nvim.chat.input")
+  if ok_in and input and input.shutdown_all then
+    pcall(input.shutdown_all)
+  end
   sessions.shutdown_all({ sync = true })
 end
 

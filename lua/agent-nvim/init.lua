@@ -205,6 +205,14 @@ function M.setup(opts)
     require("agent-nvim.chat").cancel()
   end, { desc = "Cancel the in-flight turn of the active acp-chat session" })
 
+  vim.api.nvim_create_user_command("AcpChatSend", function(cmd_opts)
+    require("agent-nvim.chat").send(cmd_opts.args)
+  end, { desc = "Send or queue a prompt in the active acp-chat session", nargs = "+" })
+
+  vim.api.nvim_create_user_command("AcpChatSteer", function(cmd_opts)
+    require("agent-nvim.chat").steer(cmd_opts.args)
+  end, { desc = "Interrupt in-flight turn and immediately steer the active acp-chat session", nargs = "+" })
+
   vim.api.nvim_create_user_command("AcpChatClose", function()
     require("agent-nvim.chat").close()
   end, { desc = "Close the active acp-chat session and terminate its agent process" })

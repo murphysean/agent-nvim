@@ -300,6 +300,14 @@ function Session:state()
   return self._state
 end
 
+function Session:is_busy()
+  return self._current_turn ~= nil
+end
+
+function Session:is_ready()
+  return self._state == "ready" and self._session_id ~= nil
+end
+
 function Session:session_id()
   return self._session_id
 end

@@ -1229,6 +1229,52 @@ function M.render_plan(chat, plan_entries)
   end
 end
 
+--- Render or clear the pending prompt queue block at the bottom of the transcript.
+function M.render_queue(chat)
+  local buf = chat.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local queue = chat.pending_queue or {}
+
+  -- Remove previous queue preview block if present.
+  if chat.queue_mark_start and chat.queue_mark_end then
+    local s = vim.api.nvim_buf_get_extmark_by_id(buf, NS, chat.queue_mark_start, {})
+    local e = vim.api.nvim_buf_get_extmark_by_id(buf, NS, chat.queue_mark_end, {})
+    pcall(vim.api.nvim_buf_del_extmark, buf, NS, chat.queue_mark_start)
+    pcall(vim.api.nvim_buf_del_extmark, buf, NS, chat.queue_mark_end)
+    chat.queue_mark_start = nil
+    chat.queue_mark_end = nil
+    if s[1] and e[1] and e[1] >= s[1] then
+      local was_mod = vim.bo[buf].modifiable
+      vim.bo[buf].modifiable = true
+      pcall(vim.api.nvim_buf_set_lines, buf, s[1], math.min(e[1] + 1, prompt_start_index(buf)), false, {})
+      vim.bo[buf].modifiable = was_mod
+    end
+  end
+
+  if #queue == 0 then
+    return
+  end
+
+  local lines = {}
+  for i, item in ipairs(queue) do
+    local badge = item.mode == "steer" and "[steering ↻]" or string.format("[queued #%d]", i)
+    local preview = clip(item.text, 64)
+    table.insert(lines, string.format("  %s %s", badge, preview))
+  end
+
+  local was_mod = vim.bo[buf].modifiable
+  vim.bo[buf].modifiable = true
+  local row = M.insert_above_prompt(buf, lines)
+  if row then
+    hl_rows(buf, row, #lines, "AgentNvimMeta")
+    chat.queue_mark_start = vim.api.nvim_buf_set_extmark(buf, NS, row, 0, { right_gravity = false })
+    chat.queue_mark_end = vim.api.nvim_buf_set_extmark(buf, NS, row + #lines - 1, 0, { right_gravity = true })
+  end
+  vim.bo[buf].modifiable = was_mod
+end
+
 --- Append a user prompt line above the prompt marker, formatted as input echo.
 --- Append the user's prompt as the opening content of the turn's card.
 ---
@@ -1239,7 +1285,8 @@ end
 --- The prompt itself is marked with a left gutter bar. That distinguishes it
 --- from the agent's prose at a glance without adding separator lines, and the
 --- bar sits at a fixed column so it survives a window resize.
-function M.append_user_prompt(chat, text)
+function M.append_user_prompt(chat, text, opts)
+  opts = opts or {}
   M.end_stream(chat)
   local buf = chat.buf
   if not vim.api.nvim_buf_is_valid(buf) then
@@ -1254,7 +1301,8 @@ function M.append_user_prompt(chat, text)
     gutter = "│"
   end
   local bar = gutter == "" and "" or (gutter .. " ")
-  local header = use_emoji(chat) and " you:" or "you:"
+  local label = opts.mode == "steer" and "you (steer ↻):" or "you:"
+  local header = use_emoji(chat) and (" " .. label) or label
   local lines = { bar .. header }
   for _, t in ipairs(vim.split(text, "\n", { plain = true })) do
     table.insert(lines, bar .. t)
