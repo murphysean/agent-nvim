@@ -109,6 +109,19 @@ local function resolve_path(file)
   return vim.fn.fnamemodify(vim.fn.getcwd() .. "/" .. file, ":p")
 end
 
+local function normalize_text(s)
+  if type(s) ~= "string" then
+    return ""
+  end
+  s = s:gsub("\r\n", "\n"):gsub("\r", "\n")
+  -- LLMs occasionally double-escape newlines (`\\n`) inside JSON tool arguments,
+  -- arriving as literal two-char `\n` sequences with no real newlines.
+  if not s:find("\n", 1, true) and s:find("\\n", 1, true) then
+    s = s:gsub("\\r\\n", "\n"):gsub("\\n", "\n"):gsub("\\t", "  ")
+  end
+  return s
+end
+
 local function normalize_stop(raw, idx)
   if type(raw) ~= "table" then
     return nil, string.format("stop %d must be a table", idx)
@@ -130,7 +143,7 @@ local function normalize_stop(raw, idx)
       if type(ann) == "table" and type(ann.text) == "string" and ann.text ~= "" then
         table.insert(annotations, {
           line = math.max(1, tonumber(ann.line) or start_line),
-          text = ann.text,
+          text = normalize_text(ann.text),
           kind = ann.kind or "note",
         })
       end
@@ -142,7 +155,7 @@ local function normalize_stop(raw, idx)
     file = raw.file,
     start_line = start_line,
     end_line = end_line,
-    narration = type(raw.narration) == "string" and raw.narration or "",
+    narration = normalize_text(raw.narration),
     annotations = annotations,
   }
 end
@@ -289,7 +302,9 @@ local function render_card()
 
   local win_w = vim.api.nvim_win_get_width(code_win)
   local win_h = vim.api.nvim_win_get_height(code_win)
-  local card_w = math.max(32, math.min(62, math.floor(win_w * 0.45)))
+  local width_cap = state.showing_summary and 76 or 62
+  local width_ratio = state.showing_summary and 0.6 or 0.45
+  local card_w = math.max(32, math.min(width_cap, math.floor(win_w * width_ratio)))
   if card_w > win_w - 4 then
     card_w = math.max(20, win_w - 4)
   end
@@ -301,7 +316,9 @@ local function render_card()
     local len = vim.fn.strdisplaywidth(l)
     wrapped_rows = wrapped_rows + math.max(1, math.ceil(len / inner_w))
   end
-  local max_h = math.max(4, math.min(18, math.floor(win_h * 0.45)))
+  local height_cap = state.showing_summary and 28 or 18
+  local height_ratio = state.showing_summary and 0.65 or 0.45
+  local max_h = math.max(4, math.min(height_cap, math.floor(win_h * height_ratio)))
   local card_h = math.max(3, math.min(max_h, wrapped_rows))
 
   local win_cfg = {
@@ -376,7 +393,7 @@ function M.start(spec)
 
   state.active = {
     title = (type(spec.title) == "string" and spec.title ~= "") and spec.title or "Code Tour",
-    summary = type(spec.summary) == "string" and spec.summary or "",
+    summary = normalize_text(spec.summary),
     base_ref = type(spec.base_ref) == "string" and spec.base_ref or nil,
     stops = stops,
     index = 1,
