@@ -99,7 +99,7 @@ registry.register("tour_status", {
   description = "Return the currently active Neovim code tour and which stop the user is viewing, or report that no tour is active.",
   inputSchema = {
     type = "object",
-    properties = {},
+    properties = vim.empty_dict(),
   },
 }, function()
   local status = require("agent-nvim.tour").status()
@@ -132,7 +132,7 @@ registry.register("tour_close", {
   description = "Close the currently active Neovim code tour, clearing highlights and the narration card.",
   inputSchema = {
     type = "object",
-    properties = {},
+    properties = vim.empty_dict(),
   },
 }, function()
   local tour = require("agent-nvim.tour")

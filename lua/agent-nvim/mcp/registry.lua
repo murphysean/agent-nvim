@@ -49,6 +49,13 @@ local function validate_arguments(arguments, schema)
 end
 
 function M.register(name, definition, handler)
+  -- In Lua, an empty `{}` encodes to JSON `[]` instead of `{}`; normalize empty
+  -- `inputSchema.properties` to `vim.empty_dict()` so LLM providers never reject
+  -- a zero-arg tool schema with `"properties": []`.
+  local schema = definition and definition.inputSchema
+  if type(schema) == "table" and type(schema.properties) == "table" and next(schema.properties) == nil then
+    schema.properties = vim.empty_dict()
+  end
   tools[name] = {
     definition = definition,
     handler = handler,
