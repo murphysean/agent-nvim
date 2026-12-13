@@ -248,11 +248,22 @@ function M.insert_above_prompt(buf, lines)
   if not vim.api.nvim_buf_is_valid(buf) then
     return nil
   end
+  local safe_lines = {}
+  for _, line in ipairs(lines or {}) do
+    local s = tostring(line or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+    if s:find("\n", 1, true) then
+      for _, part in ipairs(vim.split(s, "\n", { plain = true })) do
+        table.insert(safe_lines, part)
+      end
+    else
+      table.insert(safe_lines, s)
+    end
+  end
   return with_modifiable(buf, function()
     local plr = prompt_start_index(buf)
     -- On a brand-new buffer whose trailing line is empty, overwrite that trailing
     -- blank only if it's row 1? Keep simple append at `plr`.
-    vim.api.nvim_buf_set_lines(buf, plr, plr, false, lines)
+    vim.api.nvim_buf_set_lines(buf, plr, plr, false, safe_lines)
     return plr
   end)
 end
@@ -1530,9 +1541,15 @@ function M.append_status(chat, text)
     return
   end
   local prefix = use_emoji(chat) and "ℹ " or ""
-  local row = M.insert_above_prompt(buf, { prefix .. text })
+  local raw = tostring(text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local parts = vim.split(raw, "\n", { plain = true })
+  local out_lines = {}
+  for i, part in ipairs(parts) do
+    table.insert(out_lines, (i == 1 and prefix or "  ") .. part)
+  end
+  local row = M.insert_above_prompt(buf, out_lines)
   if row then
-    hl_rows(buf, row, 1, "AgentNvimMeta")
+    hl_rows(buf, row, #out_lines, "AgentNvimMeta")
     M.add_block(chat, "status", row)
   end
 end
