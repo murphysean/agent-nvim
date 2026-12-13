@@ -429,4 +429,28 @@ function M.show_buffer_in_code_window(bufnr, line, col, opts)
   return win
 end
 
+--- Resolve the project root: LSP root_dir, then git toplevel, then cwd.
+---@param bufnr integer|nil Buffer to inspect for an attached LSP client (default: current buffer)
+---@return string
+function M.project_root(bufnr)
+  if bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
+  local opts = bufnr and { bufnr = bufnr } or nil
+  local ok, clients = pcall(vim.lsp.get_clients, opts)
+  if ok and clients then
+    for _, client in ipairs(clients) do
+      local root = client.config and client.config.root_dir
+      if type(root) == "string" and root ~= "" then
+        return root
+      end
+    end
+  end
+  local ok_git, git_root = pcall(vim.fn.systemlist, { "git", "rev-parse", "--show-toplevel" })
+  if ok_git and vim.v.shell_error == 0 and git_root[1] and git_root[1] ~= "" then
+    return git_root[1]
+  end
+  return vim.fn.getcwd()
+end
+
 return M

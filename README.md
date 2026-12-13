@@ -94,6 +94,7 @@ single-instance setups.
 | `:McpUrl`          | Print the MCP server URL (`:McpUrl!` copies to clipboard) |
 | `:McpSample`       | Send a sampling/createMessage request    |
 | `:McpAutoComplete` | AI code completion at cursor (normal/visual) |
+| `:McpGenSnippets [ft]` | Generate project-local LuaSnip snippets for a filetype |
 | `:AcpChat`         | Open the ACP chat window                 |
 | `:AcpChatToggle`   | Toggle chat window (session stays alive) |
 | `:AcpChatNew`      | Start a new chat session                 |
@@ -115,6 +116,7 @@ When a connected client supports `sampling/createMessage`, the plugin dynamicall
 | `<leader>af` | n, v | **Fix** — repairs diagnostics (errors/warnings) in the buffer |
 | `<leader>ar` | n, v | **Refactor** — prompts for instructions, then rewrites the selection |
 | `<leader>av` | n, v | **Review** — opens a code review in a new scratch tab |
+| `<leader>as` | n | **Snippets** — generates project-local LuaSnip snippets for the current filetype |
 
 ### How it works
 
@@ -123,6 +125,33 @@ When a connected client supports `sampling/createMessage`, the plugin dynamicall
 3. The rendered prompt is sent to the connected client via `sampling/createMessage`
 4. The client's LLM generates a response
 5. The response is applied: inserted (complete), shown in a tab (explain/review), or applied to the buffer (fix/refactor)
+
+### Project snippets (`:McpGenSnippets`)
+
+`:McpGenSnippets [filetype]` (also `<leader>as`) teaches the agent your
+project's own idioms and writes LuaSnip snippets for a filetype:
+
+1. Samples up to three representative files of that filetype (source directories
+   such as `lua/`, `src/`, `lib/` are preferred over tests/docs, and generated
+   files are skipped), plus the existing snippet file and the top-level layout
+2. The agent returns a LuaSnip `from_lua` table of plain snippets — no `require`,
+   no `fmt()`, one string per body line
+3. The response is syntax-checked and evaluated in a restricted environment
+   (`io`, `os`, `require`, and `vim` are unavailable), so a bad response cannot
+   run code just by being validated
+4. The result is written to `<project>/.luasnippets/<filetype>.lua`. If that file
+   already exists you get a side-by-side diff and must confirm, so re-running
+   refines the file instead of blindly overwriting it
+5. LuaSnip is reloaded automatically when it is installed
+
+Point LuaSnip's Lua loader at the project directory once:
+
+```lua
+require("luasnip.loaders.from_lua").lazy_load({ paths = { "./.luasnippets" } })
+```
+
+Unlike the keybind, `:McpGenSnippets` also works with the ACP backend: it uses a
+sampling-capable client when one is connected, otherwise `acp.command`.
 
 ### blink.cmp Integration
 

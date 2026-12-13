@@ -4,17 +4,7 @@ local M = {}
 
 --- Resolve the workspace root via LSP root_dir, then git, then cwd.
 local function get_workspace_root()
-  local clients = vim.lsp.get_clients({ bufnr = 0 })
-  for _, client in ipairs(clients) do
-    if client.config.root_dir then
-      return client.config.root_dir
-    end
-  end
-  local git_root = vim.fn.systemlist("git rev-parse --show-toplevel")[1]
-  if vim.v.shell_error == 0 and git_root and git_root ~= "" then
-    return git_root
-  end
-  return vim.fn.getcwd()
+  return require("agent-nvim.util").project_root()
 end
 
 --- Get the relative path of a file from the workspace root.

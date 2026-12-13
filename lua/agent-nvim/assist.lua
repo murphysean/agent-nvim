@@ -68,10 +68,10 @@ local function fire_sampling(template_name, ctx_overrides, callback)
 end
 
 --- Show text in a new tab as a scratch markdown buffer.
---- Used for both explain and review output.
+--- Used for explain/review output and for rejected AI responses.
 ---@param title string Buffer name / tab label
 ---@param text string Markdown content
-local function show_scratch_tab(title, text)
+function M.scratch_tab(title, text)
   vim.cmd("tabnew")
   local buf = vim.api.nvim_get_current_buf()
   local lines = vim.split(text, "\n", { plain = true })
@@ -124,7 +124,7 @@ function M.explain()
       vim.notify("Explain returned empty", vim.log.levels.WARN)
       return
     end
-    show_scratch_tab("AI Explain", text)
+    M.scratch_tab("AI Explain", text)
   end)
 end
 
@@ -292,7 +292,7 @@ function M.review()
       vim.notify("Review returned empty", vim.log.levels.WARN)
       return
     end
-    show_scratch_tab(string.format("[AI Review] %s", filename), text)
+    M.scratch_tab(string.format("[AI Review] %s", filename), text)
   end)
 end
 

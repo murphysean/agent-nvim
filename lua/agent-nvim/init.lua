@@ -203,6 +203,10 @@ function M.setup(opts)
     require("agent-nvim.autocomplete").complete(hint, visual)
   end, { desc = "AI-powered code completion at cursor via sampling", nargs = "?", range = true })
 
+  vim.api.nvim_create_user_command("McpGenSnippets", function(cmd_opts)
+    require("agent-nvim.snippets").generate({ filetype = cmd_opts.args ~= "" and cmd_opts.args or nil })
+  end, { desc = "Generate project-local LuaSnip snippets for a filetype with the configured agent", nargs = "?" })
+
   -- ACP chat commands.
   vim.api.nvim_create_user_command("AcpChat", function()
     require("agent-nvim.chat").open()

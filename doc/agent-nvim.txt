@@ -91,6 +91,11 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 :McpAutoComplete [{hint}]                                  *:McpAutoComplete*
     AI code completion at cursor. Supports a range for visual mode.
 
+:McpGenSnippets [filetype]                               *:McpGenSnippets*
+    Generate LuaSnip snippets for a filetype from the project's own
+    conventions and write them to `.luasnippets/<filetype>.lua`.
+    Prompts with a diff before replacing an existing file.
+
 :AcpChat                                                            *:AcpChat*
     Open the ACP chat window. Creates a session if none exist.
 
@@ -308,10 +313,21 @@ When a connected MCP client supports sampling, these keybindings activate:
     <leader>af  Fix diagnostics
     <leader>ar  Refactor (prompts for instructions)
     <leader>av  Code review
+    <leader>as  Project snippets (LuaSnip, current filetype)
 
 These disappear when no capable client is connected. Sampling was removed
 from the 2026-07-28 era, so a modern client never activates them — point
 `acp.command` at an agent to get the same features there.
+
+<leader>as (`:McpGenSnippets [filetype]`) samples representative project
+files, asks the agent for a plain LuaSnip `from_lua` table, validates the
+response in a restricted environment, and writes
+`<project>/.luasnippets/<filetype>.lua`. An existing file is only replaced
+after a side-by-side diff confirmation. Load the directory once with:
+
+    require("luasnip.loaders.from_lua").lazy_load({ paths = { "./.luasnippets" } })
+
+The command also works with the ACP backend, not just sampling clients.
 
 ==============================================================================
 6. TOOLS                                                       *agent-nvim-tools*

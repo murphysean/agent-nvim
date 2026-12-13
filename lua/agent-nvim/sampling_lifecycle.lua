@@ -59,6 +59,9 @@ function M.activate()
   vim.keymap.set({ "n", "v" }, "<leader>av", function()
     require("agent-nvim.assist").review()
   end, { desc = "AI review" })
+  vim.keymap.set("n", "<leader>as", function()
+    require("agent-nvim.snippets").generate()
+  end, { desc = "AI generate project snippets" })
 
   -- Completion (blink + native)
   local completion = require("agent-nvim.completion")
@@ -83,6 +86,7 @@ function M.deactivate()
     { mode = { "n", "v" }, lhs = "<leader>af" },
     { mode = { "n", "v" }, lhs = "<leader>ar" },
     { mode = { "n", "v" }, lhs = "<leader>av" },
+    { mode = "n", lhs = "<leader>as" },
   }
   for _, map in ipairs(maps_to_remove) do
     pcall(vim.keymap.del, map.mode, map.lhs)
