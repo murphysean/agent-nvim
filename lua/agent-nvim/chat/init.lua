@@ -7,6 +7,7 @@ local input = require("agent-nvim.chat.input")
 local nav = require("agent-nvim.chat.nav")
 local permission = require("agent-nvim.chat.permission")
 local AcpSession = require("agent-nvim.acp.session")
+local live_context = require("agent-nvim.acp.live_context")
 
 local M = {}
 
@@ -48,6 +49,41 @@ end
 
 local drain_queue
 
+local function sync_live_context(chat, cb)
+  if not chat or not chat.session or not chat.session:_supports_goose_system_prompt() then
+    cb()
+    return
+  end
+
+  local enabled = chat.live_context_enabled
+  if enabled == nil then
+    enabled = live_context.cfg().enabled ~= false
+  end
+
+  if not enabled then
+    if chat._last_live_context and chat._last_live_context ~= "" then
+      chat._last_live_context = ""
+      chat.session:set_system_prompt({ mode = "append", key = live_context.KEY, text = "" }, function()
+        cb()
+      end)
+      return
+    end
+    cb()
+    return
+  end
+
+  local ok, snapshot = pcall(live_context.build)
+  if not ok or type(snapshot) ~= "string" or snapshot == chat._last_live_context then
+    cb()
+    return
+  end
+
+  chat._last_live_context = snapshot
+  chat.session:set_system_prompt({ mode = "append", key = live_context.KEY, text = snapshot }, function()
+    cb()
+  end)
+end
+
 local function start_turn(chat, item)
   if not chat or not chat.session then
     return
@@ -62,41 +98,48 @@ local function start_turn(chat, item)
   ui.append_user_prompt(chat, text, { mode = item.mode })
   notify_composer_state(chat)
 
-  chat.session:prompt({ { type = "text", text = text } }, function(err, stop_reason)
-    vim.schedule(function()
-      local was_manual_cancel = chat.manual_cancel
-      local was_steering = chat.steering_cancel
-      chat.manual_cancel = false
-      chat.steering_cancel = false
+  local function dispatch()
+    if not chat.session or not chat.session:is_ready() then
+      return
+    end
+    chat.session:prompt({ { type = "text", text = text } }, function(err, stop_reason)
+      vim.schedule(function()
+        local was_manual_cancel = chat.manual_cancel
+        local was_steering = chat.steering_cancel
+        chat.manual_cancel = false
+        chat.steering_cancel = false
 
-      if err then
-        ui.append_status(chat, "turn error: " .. (err.message or vim.inspect(err)))
-      elseif was_steering and stop_reason == "cancelled" then
-        ui.append_status(chat, "[turn interrupted for steering]")
-      else
-        ui.append_status(chat, "[turn end: " .. tostring(stop_reason) .. "]")
-      end
+        if err then
+          ui.append_status(chat, "turn error: " .. (err.message or vim.inspect(err)))
+        elseif was_steering and stop_reason == "cancelled" then
+          ui.append_status(chat, "[turn interrupted for steering]")
+        else
+          ui.append_status(chat, "[turn end: " .. tostring(stop_reason) .. "]")
+        end
 
-      ui.end_turn(chat)
-      chat.needs_sep = true
+        ui.end_turn(chat)
+        chat.needs_sep = true
 
-      if was_manual_cancel and #(chat.pending_queue or {}) > 0 then
-        chat.queue_paused = true
-        ui.append_status(
-          chat,
-          string.format(
-            "[%d queued prompt(s) paused after cancel — send a prompt or /resume to continue, /clear-queue to drop]",
-            #chat.pending_queue
+        if was_manual_cancel and #(chat.pending_queue or {}) > 0 then
+          chat.queue_paused = true
+          ui.append_status(
+            chat,
+            string.format(
+              "[%d queued prompt(s) paused after cancel — send a prompt or /resume to continue, /clear-queue to drop]",
+              #chat.pending_queue
+            )
           )
-        )
-        ui.render_queue(chat)
-        notify_composer_state(chat)
-        return
-      end
+          ui.render_queue(chat)
+          notify_composer_state(chat)
+          return
+        end
 
-      drain_queue(chat)
+        drain_queue(chat)
+      end)
     end)
-  end)
+  end
+
+  sync_live_context(chat, dispatch)
 end
 
 drain_queue = function(chat)

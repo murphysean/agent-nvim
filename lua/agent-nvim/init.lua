@@ -46,6 +46,17 @@ M.config = {
       mode = "append",
       extra = nil,
     },
+    -- Live Neovim context snapshot (active buffer, cursor, Treesitter scope,
+    -- LSP outline, open buffers, diagnostics) injected under its own keyed
+    -- system-prompt slot (`key = "nvim-context"`) before each chat turn.
+    live_context = {
+      enabled = true,
+      max_buffers = 15,
+      max_diagnostics = 10,
+      max_symbols = 25,
+      include_lsp = true,
+      include_treesitter = true,
+    },
   },
   chat_height = 15,
   -- Height (in lines) of the bottom terminal input composer window.
@@ -232,6 +243,11 @@ function M.setup(opts)
   vim.api.nvim_create_user_command("AcpChatSteer", function(cmd_opts)
     require("agent-nvim.chat").steer(cmd_opts.args)
   end, { desc = "Interrupt in-flight turn and immediately steer the active acp-chat session", nargs = "+" })
+
+  vim.api.nvim_create_user_command("AcpChatContext", function()
+    local ctx = require("agent-nvim.acp.live_context").build()
+    vim.notify(ctx, vim.log.levels.INFO)
+  end, { desc = "Preview the live Neovim editor context injected into acp-chat turns" })
 
   vim.api.nvim_create_user_command("AcpChatClose", function()
     require("agent-nvim.chat").close()

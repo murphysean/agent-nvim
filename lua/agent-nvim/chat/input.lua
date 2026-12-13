@@ -482,12 +482,31 @@ local function handle_slash_command(text)
       echo_notice("show_thinking = " .. tostring(active.opts.show_thinking))
     end
     return true
+  elseif cmd == "context" then
+    if active then
+      local lc = require("agent-nvim.acp.live_context")
+      if rest == "off" then
+        active.live_context_enabled = false
+        echo_notice("live_context = false (will clear on next turn)")
+      elseif rest == "on" then
+        active.live_context_enabled = true
+        echo_notice("live_context = true")
+      else
+        local cur = active.live_context_enabled
+        if cur == nil then
+          cur = lc.cfg().enabled ~= false
+        end
+        active.live_context_enabled = not cur
+        echo_notice("live_context = " .. tostring(active.live_context_enabled))
+      end
+    end
+    return true
   elseif cmd == "help" or cmd == "h" or cmd == "?" then
     term_write(
       clear_prompt_block()
         .. ANSI.dim
         .. "  Enter: send/queue · Ctrl-G: steer now · Ctrl-J / \\+Enter: newline · Ctrl-C: clear/cancel\r\n"
-        .. "  /steer <msg> · /pop · /resume · /clear-queue · /cancel · /new · /next · /prev · /thinking"
+        .. "  /steer <msg> · /pop · /resume · /clear-queue · /cancel · /new · /next · /prev · /thinking · /context"
         .. ANSI.reset
         .. "\r\n"
     )

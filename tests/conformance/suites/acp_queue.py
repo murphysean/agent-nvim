@@ -174,12 +174,29 @@ def run(client, check):
     ok_resumed = wait_until(lambda: "ECHO: paused_after_cancel" in get_transcript(client))
     check.check("resume_queue dispatches the paused prompt", bool(ok_resumed), get_transcript(client))
 
-    check.section("5. default agent-nvim system prompt injected before first turn")
+    check.section("5. default agent-nvim system prompt & live nvim-context injected before turn")
     wait_until(lambda: not get_state(client)["busy"])
+    # Open a real code buffer with a diagnostic so live_context captures both buffer + diagnostics!
+    lua(
+        client,
+        """
+        local p = vim.fn.getcwd() .. '/ctx_probe.lua'
+        local fh = assert(io.open(p, 'w'))
+        fh:write('local function greet()\\n  return "hi"\\nend\\n')
+        fh:close()
+        local b = require('agent-nvim.buffer_io').ensure_buffer(p)
+        local w = require('agent-nvim.util').ensure_code_window(b, { focus = false })
+        vim.api.nvim_win_set_buf(w, b)
+        vim.api.nvim_win_set_cursor(w, { 2, 2 })
+        local ns = vim.api.nvim_create_namespace('live_ctx_diag')
+        vim.diagnostic.set(ns, b, { { lnum = 1, col = 2, message = 'probe_warn', severity = vim.diagnostic.severity.WARN, source = 'probe' } })
+        """,
+    )
     lua(client, "require('agent-nvim.chat').send('DUMP_SYS_PROMPT')")
     ok_sp = wait_until(lambda: "SYSPROMPT:" in get_transcript(client))
     transcript_sp = get_transcript(client)
     check.check("default agent-nvim system prompt was appended via ACP", bool(ok_sp) and '"agent-nvim"' in transcript_sp and "Neovim Host Environment" in transcript_sp, transcript_sp[-400:])
+    check.check("live nvim-context key was injected separately with active buffer and diagnostics", '"nvim-context"' in transcript_sp and "ctx_probe.lua" in transcript_sp and "probe_warn" in transcript_sp, transcript_sp[-500:])
 
     check.section("6. shared ACP connection multiplexes multiple chat tabs and assist one-shots on one PID")
     wait_until(lambda: not get_state(client)["busy"])
