@@ -17,6 +17,7 @@ import time
 
 write_lock = threading.Lock()
 cancel_event = threading.Event()
+system_prompts = {}
 
 
 def send(obj):
@@ -31,6 +32,26 @@ def handle_prompt(req_id, params):
     blocks = params.get("prompt") or []
     text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
     cancel_event.clear()
+
+    if "DUMP_SYS_PROMPT" in text:
+        body = json.dumps(system_prompts)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sess_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-%s" % req_id,
+                        "content": {"type": "text", "text": "SYSPROMPT: " + body},
+                    },
+                },
+            }
+        )
+        time.sleep(0.02)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
 
     if "SLOW" in text:
         for step in range(1, 25):
@@ -89,13 +110,18 @@ def main():
                     "id": req_id,
                     "result": {
                         "protocolVersion": 1,
-                        "agentCapabilities": {},
-                        "agentInfo": {"name": "fake-acp", "version": "1.0"},
+                        "agentCapabilities": {"_meta": {"goose": {}}},
+                        "agentInfo": {"name": "goose-fake", "version": "1.0"},
                     },
                 }
             )
         elif method == "session/new":
             send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "fake-sess-1"}})
+        elif method == "_goose/unstable/session/system-prompt/set":
+            mode = params.get("mode", "append")
+            key = params.get("key") or "__set__"
+            system_prompts[key] = {"mode": mode, "text": params.get("text", "")}
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
         elif method == "session/prompt":
             t = threading.Thread(target=handle_prompt, args=(req_id, params), daemon=True)
             t.start()

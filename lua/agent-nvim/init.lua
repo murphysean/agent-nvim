@@ -39,6 +39,13 @@ M.config = {
     command = "goose",
     args = { "acp", "--no-builtins" },
     env = {},
+    -- System prompt guidance injected into ACP chat sessions:
+    --   mode  = "append" (layer on top of agent's default prompt) | "set" (replace) | "off"
+    --   extra = optional string or function() returning additional instructions
+    system_prompt = {
+      mode = "append",
+      extra = nil,
+    },
   },
   chat_height = 15,
   -- Height (in lines) of the bottom terminal input composer window.

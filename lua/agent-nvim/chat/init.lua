@@ -311,6 +311,11 @@ function M.new(opts)
     end,
   })
 
+  local sys_prompt = opts.system_prompt
+  if sys_prompt == nil then
+    sys_prompt = require("agent-nvim.acp.system_prompt").resolve(plugin.config)
+  end
+
   local sess = AcpSession.new({
     spawn = opts.spawn or default_spawn(),
     cwd = opts.cwd or vim.fn.getcwd(),
@@ -318,6 +323,7 @@ function M.new(opts)
     include_bridge = opts.include_bridge ~= false,
     spawn_id = "chat-" .. chat_id,
     client_info = { name = "agent-nvim", version = plugin.version },
+    system_prompt = sys_prompt,
     on_status = function(state, info)
       on_status(chat, state, info)
     end,

@@ -174,6 +174,13 @@ def run(client, check):
     ok_resumed = wait_until(lambda: "ECHO: paused_after_cancel" in get_transcript(client))
     check.check("resume_queue dispatches the paused prompt", bool(ok_resumed), get_transcript(client))
 
+    check.section("5. default agent-nvim system prompt injected before first turn")
+    wait_until(lambda: not get_state(client)["busy"])
+    lua(client, "require('agent-nvim.chat').send('DUMP_SYS_PROMPT')")
+    ok_sp = wait_until(lambda: "SYSPROMPT:" in get_transcript(client))
+    transcript_sp = get_transcript(client)
+    check.check("default agent-nvim system prompt was appended via ACP", bool(ok_sp) and '"agent-nvim"' in transcript_sp and "Neovim Host Environment" in transcript_sp, transcript_sp[-400:])
+
     lua(client, "require('agent-nvim.chat').close()")
 
 

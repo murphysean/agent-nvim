@@ -36,6 +36,7 @@ function M.new(opts)
     _session_id = nil,
     _bridge_token = nil,
     _agent_capabilities = nil,
+    _agent_info = nil,
     _state = "idle", -- idle | connecting | initialized | ready | exited | error
     _current_turn = nil, -- per-turn data while a session/prompt is in flight
   }, Session)
@@ -209,9 +210,62 @@ function Session:start(cb)
       return
     end
     self._agent_capabilities = result and result.agentCapabilities or {}
+    self._agent_info = result and result.agentInfo or {}
     self:_set_state("initialized", result)
     if cb then
       cb(nil, result)
+    end
+  end)
+end
+
+function Session:_supports_std_system_prompt()
+  local sc = self._agent_capabilities and self._agent_capabilities.sessionCapabilities
+  return type(sc) == "table" and sc.systemPrompt ~= nil
+end
+
+function Session:_supports_goose_system_prompt()
+  local name = self._agent_info and self._agent_info.name
+  if type(name) == "string" and name:lower():match("^goose") then
+    return true
+  end
+  local meta = self._agent_capabilities and self._agent_capabilities._meta
+  return type(meta) == "table" and meta.goose ~= nil
+end
+
+--- Dynamically append (keyed) or replace (`mode = "set"`) the session's system
+--- prompt when the ACP agent supports it (e.g. goose's
+--- `_goose/unstable/session/system-prompt/set`). Calls cb(err) when done.
+function Session:set_system_prompt(opts, cb)
+  if not self._session_id or not self._conn or not self._conn:is_alive() then
+    if cb then
+      cb({ code = -32000, message = "session not created" })
+    end
+    return
+  end
+  if not self:_supports_goose_system_prompt() then
+    if cb then
+      cb(nil)
+    end
+    return
+  end
+
+  local mode = (opts and opts.mode) or "append"
+  local params = {
+    sessionId = self._session_id,
+    mode = mode,
+    text = (opts and opts.text) or "",
+  }
+  if mode == "append" then
+    params.key = (opts and opts.key) or "agent-nvim"
+  end
+
+  self._conn:request("_goose/unstable/session/system-prompt/set", params, function(_, err)
+    -- Ignore method-not-found so older/non-goose agents degrade gracefully.
+    if err and err.code == -32601 then
+      err = nil
+    end
+    if cb then
+      cb(err)
     end
   end)
 end
@@ -230,10 +284,22 @@ function Session:create(cb)
     end
     return
   end
-  self._conn:request("session/new", {
+
+  local sp = self._opts.system_prompt
+  local req_params = {
     cwd = self._opts.cwd,
     mcpServers = self:_build_mcp_servers(),
-  }, function(result, err)
+  }
+  local sent_in_new = false
+  if type(sp) == "table" and type(sp.text) == "string" and sp.text ~= "" and self:_supports_std_system_prompt() then
+    req_params.systemPrompt = {
+      mode = sp.mode == "set" and "override" or "append",
+      content = { { type = "text", text = sp.text } },
+    }
+    sent_in_new = true
+  end
+
+  self._conn:request("session/new", req_params, function(result, err)
     if err then
       self:_set_state("error", err)
       if cb then
@@ -242,10 +308,25 @@ function Session:create(cb)
       return
     end
     self._session_id = result and result.sessionId
-    self:_set_state("ready", { sessionId = self._session_id })
-    if cb then
-      cb(nil, self._session_id)
+
+    local function finalize()
+      self:_set_state("ready", { sessionId = self._session_id })
+      if cb then
+        cb(nil, self._session_id)
+      end
     end
+
+    if not sent_in_new and type(sp) == "table" and type(sp.text) == "string" and sp.text ~= "" then
+      self:set_system_prompt(sp, function(sp_err)
+        if sp_err and self._opts.on_status then
+          pcall(self._opts.on_status, "warning", "system prompt update failed: " .. tostring(sp_err.message or sp_err))
+        end
+        finalize()
+      end)
+      return
+    end
+
+    finalize()
   end)
 end
 
