@@ -16,10 +16,16 @@ prompts.register("pr-review-report", {
       description = "Review focus: 'general' (full review), 'security' (auth, input, data), 'performance' (allocations, complexity, I/O), 'correctness' (logic, edge cases, types)",
       required = false,
     },
+    {
+      name = "tour",
+      description = "Whether to also launch an interactive `tour_start` walkthrough of the review findings (default true)",
+      required = false,
+    },
   },
 }, function(args)
   local target = args.target or ""
   local focus = args.focus or "general"
+  local include_tour = args.tour ~= false and args.tour ~= "false"
 
   local cwd = vim.fn.getcwd()
 
@@ -107,10 +113,19 @@ prompts.register("pr-review-report", {
     "",
     "Take your time. Read everything. Understand the change deeply.",
     "",
-    "## Phase 2: Generate the Interactive Report",
+    "## Phase 2: Deliver the Interactive Review",
     "",
-    "After your research, construct a **single Lua program** that, when executed via",
-    "`lua_exec`, creates an interactive review experience in Neovim.",
+    include_tour
+        and table.concat({
+          "Prefer calling `tour_start` once to launch a native, zero-latency interactive review tour in Neovim:",
+          "- `title`: PR review title",
+          "- `base_ref`: `" .. target .. "`",
+          "- `stops`: one stop per logical change or finding (`file`, `start_line`, `end_line`, `title`, `narration`, and `annotations` using `kind = 'warn'` for bugs/risks, `'note'` for praise/context, `'question'` for author questions)",
+          "- `summary`: the full verdict (`APPROVE` / `REQUEST_CHANGES` / `DISCUSS`), risk summary, testing notes, and open questions.",
+          "",
+          "If the user explicitly asks for a full standalone markdown report buffer as well, you may additionally open a scratch report buffer via `lua_exec`.",
+        }, "\n")
+      or "After your research, construct a **single Lua program** that, when executed via `lua_exec`, creates an interactive review experience in Neovim.",
     "",
     "The Lua program you generate should create:",
     "",

@@ -4,7 +4,7 @@ local prompts = require("agent-nvim.mcp.prompts")
 --- a structured code tour document. The agent uses neovim tools to navigate,
 --- read, and understand the project structure.
 prompts.register("code-tour", {
-  description = "Explore and document a codebase as a structured code tour. The agent navigates the project using neovim MCP tools, reads key files, traces call paths, and produces a walkthrough document.",
+  description = "Explore a codebase and launch an interactive Neovim code tour via `tour_start` (or optionally write a markdown walkthrough to a buffer or CODE_TOUR.md).",
   arguments = {
     {
       name = "focus",
@@ -18,14 +18,14 @@ prompts.register("code-tour", {
     },
     {
       name = "output",
-      description = "Where to write the tour: 'notify' (floating window), 'buffer' (new buffer), or 'file' (write to CODE_TOUR.md)",
+      description = "How to present the tour: 'tour' (default — interactive Neovim tour via tour_start), 'buffer' (new markdown buffer), 'file' (write CODE_TOUR.md), or 'notify'",
       required = false,
     },
   },
 }, function(args)
   local focus = args.focus or ""
   local depth = args.depth or "moderate"
-  local output = args.output or "buffer"
+  local output = args.output or "tour"
 
   local cwd = vim.fn.getcwd()
   local project_name = vim.fn.fnamemodify(cwd, ":t")
@@ -64,10 +64,11 @@ prompts.register("code-tour", {
   })[depth] or "Read key files, understand relationships between modules, document the architecture and main flows."
 
   local output_instruction = ({
+    tour = "Launch the tour interactively in Neovim by calling `tour_start` once with `title`, ordered `stops` (each with `file`, `start_line`, `end_line`, `title`, `narration`, and optional `annotations`), and a closing `summary`. Then give a brief overview in chat and remind the user they can navigate locally with `]t` / `[t`, `:AgentTourList`, and `:AgentTourAsk`.",
     notify = "Present the tour in a notify message (keep it concise).",
     buffer = "Create a new buffer with `nvim_exec('enew')` and write the tour there using `buffer_edit` or `write_file`.",
     file = "Write the tour to `CODE_TOUR.md` in the project root using `write_file`.",
-  })[output] or "Create a new buffer and write the tour there."
+  })[output] or "Launch the tour interactively in Neovim using `tour_start`."
 
   local system = table.concat({
     "# Code Tour Agent",
@@ -79,8 +80,8 @@ prompts.register("code-tour", {
     "1. Start by using `list_files` (recursive) to understand the project structure",
     "2. Read key files to understand architecture: entry points, configs, main modules",
     "3. Use `lsp_symbols` and `lsp_goto_definition` to trace relationships",
-    "4. Use `search_files` to find patterns, imports, and connections between modules",
-    "5. Build a mental model, then write the tour document",
+    "4. Use `search` to find patterns, imports, and connections between modules",
+    "5. Build a mental model, then deliver the tour",
     "",
     "## Tour Format",
     "Structure your tour as:",
@@ -110,7 +111,7 @@ prompts.register("code-tour", {
     "## Rules",
     "- " .. depth_instruction,
     "- " .. output_instruction,
-    "- Use neovim MCP tools (read_file, list_files, lsp_symbols, search_files) to explore.",
+    "- Use neovim MCP tools (read_file, list_files, lsp_symbols, search, tour_start) to explore and present.",
     "- Don't guess — read the actual code.",
     focus ~= "" and ("- Focus area: " .. focus) or "- Cover the project broadly.",
     "",

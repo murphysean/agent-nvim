@@ -322,6 +322,26 @@ function M.setup(opts)
     require("agent-nvim.tour").close()
   end, { desc = "Close the active code tour and clear highlights" })
 
+  vim.api.nvim_create_user_command("AgentReviewTour", function(cmd_opts)
+    local target = vim.trim(cmd_opts.args or "")
+    local prompt
+    if target ~= "" then
+      prompt = string.format(
+        "Review the git diff against `%s` (using git diff, read_file, lsp, and diagnostics) and launch an interactive code review tour via `tour_start` with logical stops, inline `warn`/`note`/`question` annotations, and a closing verdict summary.",
+        target
+      )
+    else
+      prompt =
+        "Review the current uncommitted/branch changes (or the active file if there is no git diff) and launch an interactive code review tour via `tour_start` with logical stops, inline `warn`/`note`/`question` annotations, and a closing verdict summary."
+    end
+    local chat = require("agent-nvim.chat")
+    chat.open()
+    chat.send(prompt)
+  end, {
+    desc = "Ask acp-chat to review changes and launch an interactive code tour",
+    nargs = "?",
+  })
+
   vim.keymap.set("n", "<leader>aa", function()
     require("agent-nvim.chat").open()
   end, { desc = "Open acp-chat" })
