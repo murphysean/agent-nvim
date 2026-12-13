@@ -23,14 +23,13 @@ M.config = {
   -- only the legacy revisions.
   protocol_2026 = true,
   -- Where the edit review decision is made, for 2026-07-28 clients.
-  -- true  = ask the client (MRTR `input_required` + `elicitation/create`) when
-  --         it declares the `elicitation` capability; it prompts its own user
-  --         and the retried tool call carries the answer.
-  -- false = always use the in-buffer keymaps ([a]ccept / [r]eject / ...).
-  -- Clients that do not declare elicitation, and all legacy clients, always
-  -- get the in-buffer keymaps — the server may not send an input request the
-  -- client cannot render.
-  review_via_client = true,
+  -- false (default) = always use Neovim's native in-buffer review UI
+  --                   ([a]ccept / [A]lways / [r]eject / [R]eason / [e]dit),
+  --                   which queues batched edits and works even when an MCP
+  --                   client advertises `elicitation` without rendering a prompt.
+  -- true            = delegate to the client (MRTR `input_required` +
+  --                   `elicitation/create`) when it declares `elicitation`.
+  review_via_client = false,
   -- ACP chat: spawn config for the agent. Set to nil to disable.
   -- The agent runs with `--no-builtins` (enforced on every spawn path, even
   -- if overridden here): it gets ONLY the nvim tools exposed through the

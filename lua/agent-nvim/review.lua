@@ -716,7 +716,7 @@ end
 function M.review_via_client(ctx)
   local mrtr = require("agent-nvim.mcp.mrtr")
   local cfg = require("agent-nvim").config or {}
-  if cfg.review_via_client == false then
+  if cfg.review_via_client ~= true then
     return false
   end
   if type(ctx) ~= "table" or ctx.era ~= "modern" then

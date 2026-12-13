@@ -72,6 +72,76 @@ local function get_offset_encoding(bufnr)
   return "utf-16"
 end
 
+--- Return a clear diagnostic message when no LSP client is attached to `bufnr`,
+--- or nil when at least one client is attached.
+local function check_lsp_attached(bufnr)
+  local clients = vim.lsp.get_clients({ bufnr = bufnr })
+  if #clients > 0 then
+    return nil
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  local rel = name ~= "" and buffer_io.rel_path(name) or ("[buf #" .. tostring(bufnr) .. "]")
+  local ft = vim.bo[bufnr].filetype
+  if ft == "" then
+    ft = "none"
+  end
+  local active = vim.lsp.get_clients()
+  local hint = ""
+  if #active > 0 then
+    local names = {}
+    for _, c in ipairs(active) do
+      table.insert(names, c.name)
+    end
+    hint = "; active workspace clients: " .. table.concat(names, ", ")
+  end
+  return string.format(
+    "No LSP client attached to '%s' (filetype=%s%s). Attach a client or check :LspInfo.",
+    rel,
+    ft,
+    hint
+  )
+end
+
+--- Convert Neovim `vim.diagnostic.get` entries into spec-compliant LSP
+--- `Diagnostic` objects so strict servers (e.g. rust-analyzer) accept
+--- `textDocument/codeAction` `context.diagnostics`.
+local function diagnostics_to_lsp(diags)
+  if type(vim.lsp.diagnostic) == "table" and type(vim.lsp.diagnostic.from) == "function" then
+    local ok, converted = pcall(vim.lsp.diagnostic.from, diags)
+    if ok and type(converted) == "table" then
+      return converted
+    end
+  end
+  local out = {}
+  for _, d in ipairs(diags or {}) do
+    local lsp_diag = d.user_data and d.user_data.lsp
+    if type(lsp_diag) == "table" and type(lsp_diag.range) == "table" then
+      table.insert(out, lsp_diag)
+    else
+      local s_line = d.lnum or 0
+      local s_col = d.col or 0
+      local e_line = d.end_lnum or s_line
+      local e_col = d.end_col or s_col
+      local entry = {
+        range = {
+          start = { line = s_line, character = s_col },
+          ["end"] = { line = e_line, character = e_col },
+        },
+        severity = d.severity,
+        message = d.message or "",
+      }
+      if d.code ~= nil then
+        entry.code = d.code
+      end
+      if d.source ~= nil then
+        entry.source = d.source
+      end
+      table.insert(out, entry)
+    end
+  end
+  return out
+end
+
 local function make_position_params(bufnr, line_1idx, byte_col_0idx)
   local enc = get_offset_encoding(bufnr)
   local lnum = math.max(0, line_1idx - 1)
@@ -278,6 +348,18 @@ registry.register("lsp_goto_definition", {
   local bufnr, line, col = resolve_lsp_target(args)
   local line_text = vim.api.nvim_buf_get_lines(bufnr, math.max(0, line - 1), math.max(1, line), false)[1] or ""
   local on_ident, snap_col, nearby_hints = inspect_position(line_text, col)
+  local no_lsp = check_lsp_attached(bufnr)
+  if no_lsp then
+    if not on_ident and snap_col == nil then
+      local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(bufnr))
+      local ch = line_text:sub(col + 1, col + 1)
+      local char_desc = ch == "" and "end-of-line" or string.format("'%s'", ch)
+      local hint = #nearby_hints > 0 and ("; nearby symbols on L" .. line .. ": " .. table.concat(nearby_hints, ", "))
+        or ""
+      return string.format("No symbol at %s:%d:%d (on %s%s; %s)", rel, line, col + 1, char_desc, hint, no_lsp)
+    end
+    return no_lsp
+  end
 
   local params = make_position_params(bufnr, line, col)
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/definition", params, 5000)
@@ -363,6 +445,10 @@ registry.register("lsp_references", {
   },
 }, function(args)
   local bufnr, line, col = resolve_lsp_target(args)
+  local no_lsp = check_lsp_attached(bufnr)
+  if no_lsp then
+    return no_lsp
+  end
   local params = make_position_params(bufnr, line, col)
   params.context = { includeDeclaration = true }
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/references", params, 10000)
@@ -442,6 +528,10 @@ registry.register("lsp_hover", {
   },
 }, function(args)
   local bufnr, line, col = resolve_lsp_target(args)
+  local no_lsp = check_lsp_attached(bufnr)
+  if no_lsp then
+    return no_lsp
+  end
   local params = make_position_params(bufnr, line, col)
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/hover", params, 5000)
 
@@ -546,6 +636,10 @@ registry.register("lsp_symbols", {
   },
 }, function(args)
   local bufnr = resolve_lsp_target(args)
+  local no_lsp = check_lsp_attached(bufnr)
+  if no_lsp then
+    return no_lsp
+  end
   local params = { textDocument = vim.lsp.util.make_text_document_params(bufnr) }
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/documentSymbol", params, 5000)
 
@@ -618,9 +712,12 @@ registry.register("lsp_workspace_symbols", {
     required = { "query" },
   },
 }, function(args)
+  local any_clients = vim.lsp.get_clients()
+  if #any_clients == 0 then
+    return "No active LSP clients in workspace."
+  end
   local bufnr = util.code_buf()
   if #vim.lsp.get_clients({ bufnr = bufnr }) == 0 then
-    local any_clients = vim.lsp.get_clients()
     if any_clients[1] then
       for b in pairs(any_clients[1].attached_buffers or {}) do
         if vim.api.nvim_buf_is_valid(b) then
@@ -671,7 +768,7 @@ registry.register("lsp_rename", {
     idempotentHint = true,
     openWorldHint = false,
   },
-  description = "Rename a symbol across the project using LSP",
+  description = "Rename a symbol across the project using LSP. Saves modified buffers to disk by default (set save=false to leave unsaved in buffers).",
   inputSchema = {
     type = "object",
     properties = {
@@ -695,11 +792,19 @@ registry.register("lsp_rename", {
         type = "integer",
         description = "Column of the symbol (1-indexed). Default: code cursor column.",
       },
+      save = {
+        type = "boolean",
+        description = "Write modified buffers to disk after applying the rename. Default true.",
+      },
     },
     required = { "new_name" },
   },
 }, function(args)
   local bufnr, line, col = resolve_lsp_target(args)
+  local no_lsp = check_lsp_attached(bufnr)
+  if no_lsp then
+    return no_lsp
+  end
   local params = make_position_params(bufnr, line, col)
   params.newName = args.new_name
 
@@ -709,17 +814,67 @@ registry.register("lsp_rename", {
     return "Rename failed: no LSP response"
   end
 
-  for _, server_result in pairs(results) do
+  local should_save = args.save ~= false
+  for client_id, server_result in pairs(results) do
     if server_result.result then
-      vim.lsp.util.apply_workspace_edit(server_result.result, get_offset_encoding(bufnr))
-      local changes = server_result.result.changes or server_result.result.documentChanges
-      local file_count = 0
-      if changes then
-        for _ in pairs(changes) do
-          file_count = file_count + 1
+      local client = vim.lsp.get_client_by_id(client_id)
+      local enc = (client and client.offset_encoding) or get_offset_encoding(bufnr)
+      vim.lsp.util.apply_workspace_edit(server_result.result, enc)
+
+      -- Collect touched URIs from both `changes` and `documentChanges`.
+      local seen = {}
+      local files = {}
+      local function record_uri(uri)
+        if type(uri) ~= "string" or seen[uri] then
+          return
+        end
+        seen[uri] = true
+        local fname = vim.uri_to_fname(uri)
+        table.insert(files, { fname = fname, rel = buffer_io.rel_path(fname) })
+      end
+
+      if type(server_result.result.changes) == "table" then
+        for uri in pairs(server_result.result.changes) do
+          record_uri(uri)
         end
       end
-      return string.format("Renamed to '%s' across %d file(s)", args.new_name, file_count)
+      if type(server_result.result.documentChanges) == "table" then
+        for _, dc in ipairs(server_result.result.documentChanges) do
+          if type(dc) == "table" then
+            if dc.textDocument and dc.textDocument.uri then
+              record_uri(dc.textDocument.uri)
+            elseif dc.newUri then
+              record_uri(dc.newUri)
+            elseif dc.uri then
+              record_uri(dc.uri)
+            end
+          end
+        end
+      end
+
+      local rels = {}
+      local save_errors = {}
+      for _, f in ipairs(files) do
+        table.insert(rels, f.rel)
+        if should_save then
+          local b = vim.fn.bufnr(f.fname)
+          if b ~= -1 and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified then
+            local ok_w, werr = pcall(vim.api.nvim_buf_call, b, function()
+              vim.cmd("silent write")
+            end)
+            if not ok_w then
+              table.insert(save_errors, f.rel .. ": " .. tostring(werr))
+            end
+          end
+        end
+      end
+
+      local status = should_save and "saved" or "unsaved in buffers"
+      if #save_errors > 0 then
+        status = "save errors: " .. table.concat(save_errors, "; ")
+      end
+      local list = #rels > 0 and (": " .. table.concat(rels, ", ")) or ""
+      return string.format("Renamed to '%s' across %d file(s) (%s)%s", args.new_name, #files, status, list)
     end
   end
 
@@ -734,7 +889,7 @@ registry.register("lsp_code_actions", {
     idempotentHint = false,
     openWorldHint = false,
   },
-  description = "Get or apply available LSP code actions at a position",
+  description = "Get or apply available LSP code actions at a line/position (resolving deferred edits via codeAction/resolve when applying).",
   inputSchema = {
     type = "object",
     properties = {
@@ -750,6 +905,14 @@ registry.register("lsp_code_actions", {
         type = "integer",
         description = "Line number (1-indexed). Default: code cursor line.",
       },
+      column = {
+        type = "integer",
+        description = "Optional column (1-indexed). When omitted, spans the full line to capture all line-level quickfixes and refactors.",
+      },
+      end_line = {
+        type = "integer",
+        description = "Optional end line (1-indexed) for a multi-line range.",
+      },
       apply = {
         type = "integer",
         description = "1-based index of the code action to apply.",
@@ -762,11 +925,38 @@ registry.register("lsp_code_actions", {
   },
 }, function(args)
   local bufnr, line, col = resolve_lsp_target(args)
-  local pos_params = make_position_params(bufnr, line, col)
+  local no_lsp = check_lsp_attached(bufnr)
+  if no_lsp then
+    return no_lsp
+  end
+
+  local lnum = math.max(0, line - 1)
+  local end_lnum = args.end_line and math.max(lnum, args.end_line - 1) or lnum
+  local range
+  if args.column ~= nil and args.end_line == nil then
+    local pos_params = make_position_params(bufnr, line, col)
+    range = { start = pos_params.position, ["end"] = pos_params.position }
+  else
+    local end_line_text = vim.api.nvim_buf_get_lines(bufnr, end_lnum, end_lnum + 1, false)[1] or ""
+    local end_pos = make_position_params(bufnr, end_lnum + 1, #end_line_text).position
+    range = {
+      start = { line = lnum, character = 0 },
+      ["end"] = end_pos,
+    }
+  end
+
+  -- Collect diagnostics across the requested line range and convert to LSP shape.
+  local raw_diags = {}
+  for l = lnum, end_lnum do
+    vim.list_extend(raw_diags, vim.diagnostic.get(bufnr, { lnum = l }))
+  end
+
   local params = {
-    textDocument = pos_params.textDocument,
-    range = { start = pos_params.position, ["end"] = pos_params.position },
-    context = { diagnostics = vim.diagnostic.get(bufnr, { lnum = math.max(0, line - 1) }) },
+    textDocument = vim.lsp.util.make_text_document_params(bufnr),
+    range = range,
+    context = {
+      diagnostics = diagnostics_to_lsp(raw_diags),
+    },
   }
 
   local results = vim.lsp.buf_request_sync(bufnr, "textDocument/codeAction", params, 5000)
@@ -776,11 +966,17 @@ registry.register("lsp_code_actions", {
   end
 
   local actions = {}
-  for _, server_result in pairs(results) do
+  local errors = {}
+  for client_id, server_result in pairs(results) do
+    if server_result.err then
+      table.insert(errors, server_result.err.message or tostring(server_result.err))
+    end
     if server_result.result then
       for _, action in ipairs(server_result.result) do
         table.insert(actions, {
-          title = action.title,
+          client_id = client_id,
+          raw = action,
+          title = action.title or "(untitled)",
           kind = action.kind,
         })
       end
@@ -788,22 +984,41 @@ registry.register("lsp_code_actions", {
   end
 
   if #actions == 0 then
+    if #errors > 0 then
+      return "No code actions available (LSP error: " .. table.concat(errors, "; ") .. ")"
+    end
     return "No code actions available"
   end
 
   local apply_idx = args.apply or (args.apply_first and 1 or nil)
-  if apply_idx and actions[apply_idx] then
-    local target_title = actions[apply_idx].title
-    local win = util.show_buffer_in_code_window(bufnr, line, col, { focus = false })
-    vim.api.nvim_win_call(win, function()
-      vim.lsp.buf.code_action({
-        apply = true,
-        filter = function(a)
-          return a.title == target_title
-        end,
-      })
-    end)
-    return "Applied action: " .. target_title
+  if apply_idx then
+    local chosen = actions[apply_idx]
+    if not chosen then
+      return string.format("Invalid action index %d (1..%d available)", apply_idx, #actions)
+    end
+    local client = vim.lsp.get_client_by_id(chosen.client_id)
+    local action = chosen.raw
+    -- Resolve deferred edits via `codeAction/resolve` when supported.
+    if not action.edit and client and client:supports_method("codeAction/resolve") then
+      local resolved = client:request_sync("codeAction/resolve", action, 5000, bufnr)
+      if resolved and resolved.result then
+        action = resolved.result
+      end
+    end
+    local enc = (client and client.offset_encoding) or get_offset_encoding(bufnr)
+    if action.edit then
+      vim.lsp.util.apply_workspace_edit(action.edit, enc)
+    end
+    if action.command then
+      local cmd = type(action.command) == "table" and action.command or action
+      if client and client:supports_method("workspace/executeCommand") then
+        client:request_sync("workspace/executeCommand", {
+          command = cmd.command,
+          arguments = cmd.arguments,
+        }, 5000, bufnr)
+      end
+    end
+    return "Applied action: " .. chosen.title
   end
 
   local lines = {}

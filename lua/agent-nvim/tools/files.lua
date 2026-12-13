@@ -657,9 +657,41 @@ registry.register("diagnostics", {
     opts.severity = severity_map[args.severity]
   end
 
+  local notes = {}
+  local modified_files = {}
+  if bufnr then
+    if vim.bo[bufnr].modified then
+      local name = vim.api.nvim_buf_get_name(bufnr)
+      table.insert(modified_files, name ~= "" and buffer_io.rel_path(name) or ("#" .. bufnr))
+    end
+    if #vim.lsp.get_clients({ bufnr = bufnr }) == 0 then
+      table.insert(notes, "no LSP client attached to target buffer")
+    end
+  else
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buflisted and vim.bo[b].modified and util.is_code_buf(b) then
+        local name = vim.api.nvim_buf_get_name(b)
+        table.insert(modified_files, name ~= "" and buffer_io.rel_path(name) or ("#" .. b))
+      end
+    end
+  end
+  if #modified_files > 0 then
+    local shown = vim.list_slice(modified_files, 1, math.min(3, #modified_files))
+    local extra = #modified_files > 3 and string.format(" +%d more", #modified_files - 3) or ""
+    table.insert(
+      notes,
+      string.format(
+        "unsaved edits in %s%s; save-triggered linters (e.g. rust-analyzer flycheck) update after :write",
+        table.concat(shown, ", "),
+        extra
+      )
+    )
+  end
+  local note_suffix = #notes > 0 and (" (note: " .. table.concat(notes, "; ") .. ")") or ""
+
   local diagnostics = vim.diagnostic.get(bufnr, opts)
   if #diagnostics == 0 then
-    return "No diagnostics"
+    return "No diagnostics" .. note_suffix
   end
 
   local sev_short = { "E", "W", "I", "H" }
@@ -685,6 +717,7 @@ registry.register("diagnostics", {
   end
 
   local summary = string.format("%dE %dW %dI %dH (%d total)", counts[1], counts[2], counts[3], counts[4], #diagnostics)
+    .. note_suffix
   return format.join_capped(lines, {
     header = summary,
     limit = args.limit,

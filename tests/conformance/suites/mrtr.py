@@ -251,6 +251,9 @@ def ignore_suite(client, check):
 def edit_file_suite(client, check):
     """The review the plugin actually ships, over the wire."""
     check.section("edit_file")
+    # Client-delegated review is opt-in (review_via_client=false by default so
+    # Neovim's native in-buffer diff UI handles reviews unless opted in).
+    client.tool("lua_exec", {"code": "require('agent-nvim').config.review_via_client = true"}, id=129)
     target = scratch("conformance_edit.txt", "hello\nworld\n")
 
     status, _, pending = client.tool("edit_file", {"path": "conformance_edit.txt", "old_string": "hello", "new_string": "goodbye"}, id=130, capabilities=ELICIT)
@@ -344,6 +347,7 @@ def run(client, check):
         ignore_suite(client, check)
         edit_file_suite(client, check)
     finally:
+        client.tool("lua_exec", {"code": "require('agent-nvim').config.review_via_client = false"}, id=199)
         for path in SCRATCH_FILES:
             if os.path.exists(path):
                 os.remove(path)
