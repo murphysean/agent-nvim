@@ -132,6 +132,17 @@ function M.check()
     vim.health.info("No chat sessions")
   end
 
+  local ok_pool, acp_pool = pcall(require, "agent-nvim.acp.pool")
+  if ok_pool then
+    local conns = acp_pool.list()
+    if #conns > 0 then
+      vim.health.ok(string.format("%d pooled ACP connection(s)", #conns))
+      for _, p in ipairs(conns) do
+        vim.health.info(string.format("  %s [%s, %d active session(s)]", p.command, p.state, p.sessions))
+      end
+    end
+  end
+
   -- Tool defaults
   local tcfg = require("agent-nvim.tools.format").cfg()
   vim.health.info(

@@ -571,6 +571,7 @@ function M.shutdown()
     pcall(input.shutdown_all)
   end
   sessions.shutdown_all({ sync = true })
+  require("agent-nvim.acp.pool").shutdown_all({ sync = true })
 end
 
 return M

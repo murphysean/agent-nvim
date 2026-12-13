@@ -80,12 +80,13 @@ local function via_acp(system_prompt, user_text, callback)
     },
     cwd = vim.fn.getcwd(),
     plugin_dir = plugin.plugin_dir(),
+    shared = true,
     -- Skip the bridge for one-shot assist: it's a quick inline answer, and
-    -- avoiding the bridge cuts startup. The agent still gets the nvim tools
-    -- via the MCP bridge when the chat UI is used.
+    -- reusing the shared ACP connection avoids process startup completely.
     include_bridge = false,
     spawn_id = "assist-oneshot",
-    client_info = { name = "agent-nvim-assist", version = plugin.version },
+    client_info = { name = "agent-nvim", version = plugin.version },
+    system_prompt = { mode = "set", text = system_prompt },
     on_update = function(params)
       local update = params and params.update or {}
       if update.sessionUpdate == "agent_message_chunk" then
@@ -130,8 +131,14 @@ local function via_acp(system_prompt, user_text, callback)
         finish(create_err)
         return
       end
+      -- If the agent doesn't support system_prompt injection, fall back to
+      -- prefixing the system instructions onto the user prompt.
+      local prompt_text = user_text
+      if not sess:_supports_goose_system_prompt() and not sess:_supports_std_system_prompt() then
+        prompt_text = "System: " .. system_prompt .. "\n\n" .. user_text
+      end
       sess:prompt({
-        { type = "text", text = "System: " .. system_prompt .. "\n\n" .. user_text },
+        { type = "text", text = prompt_text },
       }, function(prompt_err)
         finish(prompt_err)
       end)

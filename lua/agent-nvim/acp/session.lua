@@ -1,14 +1,13 @@
---- ACP session: glue between the raw JSON-RPC connection and the editor's
---- chat UI. Wraps initialize + session/new + session/prompt; routes
---- session/update notifications to subscribers; answers fs/* and
---- session/request_permission via pluggable handlers.
+--- ACP session: glue between a shared (or dedicated) JSON-RPC connection and
+--- the editor's chat / assist UI.
 ---
---- One Session instance corresponds to one ACP `sessionId` (one chat tab).
---- Multiple Sessions can share a single Connection, but for now we use one
---- Connection per Session to keep cancellation and lifecycle simple — the
---- Chat layer can promote to shared connections later if perf demands it.
+--- By default (`opts.shared ~= false`), multiple Session instances with the same
+--- spawn config multiplex onto ONE pooled ACP process via `agent-nvim.acp.pool`,
+--- routing `session/update` and `session/request_permission` strictly by
+--- `sessionId`. Pass `shared = false` to spawn an isolated dedicated process.
 
 local Connection = require("agent-nvim.acp.connection")
+local pool = require("agent-nvim.acp.pool")
 local bridge = require("agent-nvim.bridge")
 
 local M = {}
@@ -19,11 +18,13 @@ local Session = {}
 Session.__index = Session
 
 --- opts:
----   spawn         { command, args, env }    — how to launch the agent (server-side)
+---   spawn         { command, args, env }    — how to launch the agent
 ---   cwd           string                    — working directory for the session
----   include_bridge boolean (default true)   — pass agent-nvim stdio bridge in mcpServers
+---   shared        boolean (default true)    — share a pooled ACP process
+---   include_bridge boolean (default true)   — pass agent-nvim MCP server in mcpServers
 ---   plugin_dir    string                    — path to plugin root (for bin/...)
 ---   client_info   { name, version }         — sent in initialize.clientInfo
+---   system_prompt { mode, key?, text }      — optional system prompt guidance
 ---   on_update     fn(update_obj)            — session/update notification stream
 ---   on_status     fn(state, info)           — connecting | ready | error | exited
 ---   on_permission fn(params, respond)       — session/request_permission handler
@@ -32,6 +33,8 @@ function M.new(opts)
   assert(opts.plugin_dir, "Session.new: plugin_dir required (for bridge script path)")
   return setmetatable({
     _opts = opts,
+    _shared = opts.shared ~= false,
+    _pool_entry = nil,
     _conn = nil,
     _session_id = nil,
     _bridge_token = nil,
@@ -62,7 +65,6 @@ function Session:_build_mcp_servers()
         headers = {},
       })
     else
-      -- HTTP server not running; fall back to stdio bridge via RPC socket.
       local servername = vim.v.servername
       if not servername or servername == "" then
         if self._opts.on_status then
@@ -92,6 +94,35 @@ function Session:_build_mcp_servers()
     table.insert(servers, extra)
   end
   return servers
+end
+
+function Session:_handle_update(params)
+  if self._opts.on_update then
+    pcall(self._opts.on_update, params)
+  end
+end
+
+function Session:_handle_permission(params, respond)
+  if self._opts.on_permission then
+    self._opts.on_permission(params, respond)
+  else
+    respond({ outcome = { outcome = "selected", optionId = "reject-once" } })
+  end
+end
+
+function Session:_handle_exit(code, signal)
+  if self._bridge_token then
+    bridge.revoke(self._bridge_token)
+    self._bridge_token = nil
+  end
+  self._conn = nil
+  self._pool_entry = nil
+  self:_set_state("exited", { code = code, signal = signal })
+  if self._current_turn and self._current_turn.cb then
+    local turn_cb = self._current_turn.cb
+    self._current_turn = nil
+    turn_cb({ code = -32099, message = "agent exited mid-turn" }, nil)
+  end
 end
 
 function Session:_dispatch_inbound_request(method, params, respond)
@@ -124,29 +155,19 @@ function Session:_dispatch_inbound_request(method, params, respond)
     return
   end
   if method == "session/request_permission" then
-    if self._opts.on_permission then
-      self._opts.on_permission(params, respond)
-    else
-      -- Default: reject. Safer than auto-allowing destructive ops.
-      respond({ outcome = { outcome = "selected", optionId = "reject-once" } })
-    end
+    self:_handle_permission(params, respond)
     return
   end
-  -- Unknown method: respond with method-not-found.
   respond({ code = -32601, message = "Method not found: " .. method }, true)
 end
 
 local function dispatch_notification(self, method, params)
   if method == "session/update" then
-    if self._opts.on_update then
-      pcall(self._opts.on_update, params)
-    end
-    return
+    self:_handle_update(params)
   end
-  -- Other notifications are silently ignored per ACP guidance.
 end
 
---- Spawn the agent and run initialize. Calls cb(err) on completion.
+--- Connect to (or spawn) the agent and run initialize. Calls cb(err) on completion.
 function Session:start(cb)
   if self._conn then
     if cb then
@@ -155,6 +176,32 @@ function Session:start(cb)
     return
   end
   self:_set_state("connecting")
+
+  if self._shared then
+    pool.acquire({
+      spawn = self._opts.spawn,
+      cwd = self._opts.cwd,
+      client_info = self._opts.client_info,
+    }, function(err, entry)
+      if err or not entry then
+        self:_set_state("error", err or "pool acquire failed")
+        if cb then
+          cb(err or { code = -32099, message = "pool acquire failed" })
+        end
+        return
+      end
+      self._pool_entry = entry
+      self._conn = entry.conn
+      self._agent_capabilities = entry.agent_capabilities or {}
+      self._agent_info = entry.agent_info or {}
+      pool.attach_subscriber(entry, self)
+      self:_set_state("initialized", entry.init_result)
+      if cb then
+        cb(nil, entry.init_result)
+      end
+    end)
+    return
+  end
 
   self._conn = Connection.new({
     command = self._opts.spawn.command,
@@ -168,17 +215,7 @@ function Session:start(cb)
       self:_dispatch_inbound_request(method, params, respond)
     end,
     on_exit = function(code, signal)
-      if self._bridge_token then
-        bridge.revoke(self._bridge_token)
-        self._bridge_token = nil
-      end
-      self:_set_state("exited", { code = code, signal = signal })
-      -- Fail an in-flight turn.
-      if self._current_turn and self._current_turn.cb then
-        local turn_cb = self._current_turn.cb
-        self._current_turn = nil
-        turn_cb(nil, { code = -32099, message = "agent exited mid-turn" })
-      end
+      self:_handle_exit(code, signal)
     end,
     on_stderr = self._opts.on_stderr,
   })
@@ -191,12 +228,6 @@ function Session:start(cb)
     return
   end
 
-  -- initialize
-  -- NOTE: we deliberately do NOT advertise fs/terminal capabilities. If we
-  -- did, goose's ACP server would inject its "developer" client (read/write/
-  -- edit/shell tools) on top of our MCP bridge. We want the agent to use ONLY
-  -- the nvim tools exposed through the agent-nvim MCP server, so we leave
-  -- these capabilities unset.
   self._conn:request("initialize", {
     protocolVersion = PROTOCOL_VERSION,
     clientCapabilities = {},
@@ -232,9 +263,13 @@ function Session:_supports_goose_system_prompt()
   return type(meta) == "table" and meta.goose ~= nil
 end
 
+function Session:_supports_session_close()
+  local sc = self._agent_capabilities and self._agent_capabilities.sessionCapabilities
+  return type(sc) == "table" and sc.close ~= nil
+end
+
 --- Dynamically append (keyed) or replace (`mode = "set"`) the session's system
---- prompt when the ACP agent supports it (e.g. goose's
---- `_goose/unstable/session/system-prompt/set`). Calls cb(err) when done.
+--- prompt when the ACP agent supports it. Calls cb(err) when done.
 function Session:set_system_prompt(opts, cb)
   if not self._session_id or not self._conn or not self._conn:is_alive() then
     if cb then
@@ -260,7 +295,6 @@ function Session:set_system_prompt(opts, cb)
   end
 
   self._conn:request("_goose/unstable/session/system-prompt/set", params, function(_, err)
-    -- Ignore method-not-found so older/non-goose agents degrade gracefully.
     if err and err.code == -32601 then
       err = nil
     end
@@ -308,6 +342,9 @@ function Session:create(cb)
       return
     end
     self._session_id = result and result.sessionId
+    if self._pool_entry and self._session_id then
+      pool.register_session(self._pool_entry, self._session_id, self)
+    end
 
     local function finalize()
       self:_set_state("ready", { sessionId = self._session_id })
@@ -350,8 +387,6 @@ function Session:prompt(content_blocks, cb)
     sessionId = self._session_id,
     prompt = content_blocks,
   }, function(result, err)
-    -- Guard against double-callback: on_exit may have already fired and
-    -- cleared _current_turn. Only invoke cb if we still own the turn.
     if not self._current_turn then
       return
     end
@@ -368,8 +403,7 @@ function Session:prompt(content_blocks, cb)
   end)
 end
 
---- Cancel the in-flight turn. Per ACP, this is a notification; the agent
---- replies to the outstanding session/prompt with stop_reason=cancelled.
+--- Cancel the in-flight turn.
 function Session:cancel()
   if not self._session_id or not self._conn then
     return
@@ -397,13 +431,36 @@ function Session:agent_capabilities()
   return self._agent_capabilities
 end
 
---- Tear down the session and the underlying process.
---- opts.sync — passed through to Connection:stop (see comment there).
+--- Close this session. For pooled sessions (`shared = true`), cancels any
+--- in-flight turn, sends `session/close` if supported, and detaches from the
+--- pool WITHOUT killing the shared agent process. For dedicated sessions
+--- (`shared = false`), terminates the underlying process.
 function Session:stop(opts)
   if self._bridge_token then
     bridge.revoke(self._bridge_token)
     self._bridge_token = nil
   end
+  if self._current_turn then
+    self:cancel()
+    self._current_turn = nil
+  end
+
+  if self._shared then
+    local sid = self._session_id
+    local conn = self._conn
+    if self._pool_entry then
+      pool.unregister_session(self._pool_entry, sid, self)
+      self._pool_entry = nil
+    end
+    if sid and conn and conn:is_alive() and self:_supports_session_close() then
+      conn:request("session/close", { sessionId = sid }, function() end)
+    end
+    self._session_id = nil
+    self._conn = nil
+    self._state = "exited"
+    return
+  end
+
   if self._conn then
     self._conn:stop(opts)
   end

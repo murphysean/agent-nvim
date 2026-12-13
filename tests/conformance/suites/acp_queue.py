@@ -181,7 +181,62 @@ def run(client, check):
     transcript_sp = get_transcript(client)
     check.check("default agent-nvim system prompt was appended via ACP", bool(ok_sp) and '"agent-nvim"' in transcript_sp and "Neovim Host Environment" in transcript_sp, transcript_sp[-400:])
 
+    check.section("6. shared ACP connection multiplexes multiple chat tabs and assist one-shots on one PID")
+    wait_until(lambda: not get_state(client)["busy"])
+    lua(client, "require('agent-nvim.chat').send('DUMP_PID')")
+    wait_until(lambda: "SID:fake-sess-1" in get_transcript(client))
+    t1 = get_transcript(client)
+    pid1 = [tok for tok in t1.split() if tok.startswith("PID:")][-1]
+
+    # Open a second chat session with the exact same spawn config -> must reuse same PID!
+    lua(
+        client,
+        """
+        local chat = require('agent-nvim.chat')
+        chat.new({
+          spawn = { command = 'python3', args = { '-u', %s } },
+          include_bridge = false,
+          show = true,
+        })
+        chat.send('DUMP_PID')
+        """
+        % json.dumps(FAKE_AGENT),
+    )
+    ok_s2 = wait_until(lambda: "SID:fake-sess-2" in get_transcript(client))
+    t2 = get_transcript(client)
+    pid2 = [tok for tok in t2.split() if tok.startswith("PID:")][-1] if ok_s2 else ""
+    check.check("second chat tab got its own sessionId on the SAME pooled PID", bool(ok_s2) and pid2 == pid1, (pid1, pid2))
+    check.check("chat 1 output did not leak into chat 2 transcript", "first_startup_msg" not in t2)
+
+    pool_count = int(lua(client, "result = tostring(#require('agent-nvim.acp.pool').list())"))
+    check.check("pool holds exactly 1 shared ACP connection", pool_count == 1, pool_count)
+
+    # Fire an assist_backend one-shot on the same spawn config -> must also reuse the same PID!
+    lua(
+        client,
+        """
+        local plugin = require('agent-nvim')
+        plugin.config.acp.command = 'python3'
+        plugin.config.acp.args = { '-u', %s }
+        _G._assist_out = nil
+        require('agent-nvim.assist_backend').send('CUSTOM_ASSIST_SYS', 'DUMP_PID', function(text, err)
+          _G._assist_out = err and ('ERR:' .. tostring(err)) or tostring(text)
+        end)
+        """
+        % json.dumps(FAKE_AGENT),
+    )
+    assist_out = wait_until(
+        lambda: (lambda v: v if v and v != "PENDING" else None)(lua(client, "result = _G._assist_out or 'PENDING'"))
+    )
+    check.check("assist one-shot multiplexed onto the SAME pooled PID", pid1 in (assist_out or "") and "SID:fake-sess-3" in (assist_out or ""), (pid1, assist_out))
+
+    # Closing chat 2 sends session/close without killing the shared process -> chat 1 still works!
     lua(client, "require('agent-nvim.chat').close()")
+    lua(client, "require('agent-nvim.chat').send('still_alive_on_chat1')")
+    ok_c1 = wait_until(lambda: "ECHO: still_alive_on_chat1" in get_transcript(client))
+    check.check("chat 1 continues working after chat 2 closes", bool(ok_c1))
+
+    lua(client, "require('agent-nvim.chat').close(); require('agent-nvim.acp.pool').shutdown_all({ sync = true })")
 
 
 if __name__ == "__main__":
