@@ -12,6 +12,7 @@ function M.register_all()
   require("agent-nvim.tools.quickfix")
   require("agent-nvim.tools.terminal")
   require("agent-nvim.tools.commands")
+  require("agent-nvim.tools.tour")
 end
 
 return M

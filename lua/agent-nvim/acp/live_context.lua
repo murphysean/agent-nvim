@@ -251,6 +251,26 @@ function M.build(opts)
     string.format("- Workspace: `%s`%s", cwd, branch and (" (git: `" .. branch .. "`)") or ""),
   }
 
+  local ok_tour, tour = pcall(require, "agent-nvim.tour")
+  local tstatus = ok_tour and tour.status and tour.status() or nil
+  if tstatus and tstatus.stop then
+    local st = tstatus.stop
+    local range = (st.end_line and st.end_line > st.start_line)
+        and string.format("%s:%d-%d", st.file, st.start_line, st.end_line)
+      or string.format("%s:%d", st.file, st.start_line)
+    table.insert(
+      sections,
+      string.format(
+        "- Active tour: '%s' — Stop %d/%d: %s (`%s`)",
+        tstatus.title,
+        tstatus.index,
+        tstatus.total,
+        st.title,
+        range
+      )
+    )
+  end
+
   local buf, line, col = util.code_cursor()
   if buf and vim.api.nvim_buf_is_valid(buf) and util.is_code_buf(buf) then
     local name = vim.api.nvim_buf_get_name(buf)

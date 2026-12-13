@@ -273,6 +273,55 @@ function M.setup(opts)
     require("agent-nvim.review").focus()
   end, { desc = "Jump to the buffer/line of the active pending MCP edit review" })
 
+  vim.api.nvim_create_user_command("AgentTourNext", function()
+    require("agent-nvim.tour").next()
+  end, { desc = "Advance to the next stop in the active code tour" })
+
+  vim.api.nvim_create_user_command("AgentTourPrev", function()
+    require("agent-nvim.tour").prev()
+  end, { desc = "Go back to the previous stop in the active code tour" })
+
+  vim.api.nvim_create_user_command("AgentTourGoto", function(cmd_opts)
+    local ok, err = require("agent-nvim.tour").goto_stop(tonumber(cmd_opts.args))
+    if not ok and err then
+      vim.notify("AgentTour: " .. err, vim.log.levels.WARN)
+    end
+  end, { desc = "Jump to a 1-based stop number in the active code tour", nargs = 1 })
+
+  vim.api.nvim_create_user_command("AgentTourList", function()
+    require("agent-nvim.tour").list()
+  end, { desc = "Pick and jump to any stop in the active code tour" })
+
+  vim.api.nvim_create_user_command("AgentTourToggle", function()
+    require("agent-nvim.tour").toggle_card()
+  end, { desc = "Show or hide the floating code tour narration card" })
+
+  vim.api.nvim_create_user_command("AgentTourFocus", function()
+    require("agent-nvim.tour").focus_card()
+  end, { desc = "Focus the floating code tour narration card" })
+
+  vim.api.nvim_create_user_command("AgentTourAsk", function(cmd_opts)
+    require("agent-nvim.tour").ask(cmd_opts.args)
+  end, { desc = "Ask acp-chat a question about the current code tour stop", nargs = "*" })
+
+  vim.api.nvim_create_user_command("AgentTourSave", function(cmd_opts)
+    local ok, err = require("agent-nvim.tour").save(cmd_opts.args)
+    if not ok and err then
+      vim.notify("AgentTour: " .. err, vim.log.levels.WARN)
+    end
+  end, { desc = "Save the active code tour to a JSON file", nargs = "?", complete = "file" })
+
+  vim.api.nvim_create_user_command("AgentTourLoad", function(cmd_opts)
+    local res, err = require("agent-nvim.tour").load(cmd_opts.args)
+    if not res and err then
+      vim.notify("AgentTour: " .. err, vim.log.levels.WARN)
+    end
+  end, { desc = "Load and start a saved JSON code tour", nargs = 1, complete = "file" })
+
+  vim.api.nvim_create_user_command("AgentTourClose", function()
+    require("agent-nvim.tour").close()
+  end, { desc = "Close the active code tour and clear highlights" })
+
   vim.keymap.set("n", "<leader>aa", function()
     require("agent-nvim.chat").open()
   end, { desc = "Open acp-chat" })
