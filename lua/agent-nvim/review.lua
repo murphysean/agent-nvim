@@ -3,6 +3,38 @@ local M = {}
 local ns = vim.api.nvim_create_namespace("mcp_review")
 
 local pending_review = nil
+local review_queue = {}
+
+local REVIEW_KEYS = { "a", "A", "r", "R", "e" }
+
+local function footer_label()
+  if #review_queue > 0 then
+    return string.format(
+      "─── [a]ccept  [A]lways  [r]eject  [R]eason  [e]dit  (+%d queued) ───",
+      #review_queue
+    )
+  end
+  return "─── [a]ccept  [A]lways  [r]eject  [R]eason  [e]dit ───"
+end
+
+local function refresh_active_footer()
+  if not pending_review then
+    return
+  end
+  local bufnr = pending_review.bufnr
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  if pending_review.footer_id then
+    pcall(vim.api.nvim_buf_del_extmark, bufnr, ns, pending_review.footer_id)
+  end
+  local max_row = math.max(0, vim.api.nvim_buf_line_count(bufnr) - 1)
+  local footer_line = math.max(0, math.min(pending_review.footer_line or max_row, max_row))
+  pending_review.footer_id = vim.api.nvim_buf_set_extmark(bufnr, ns, footer_line, 0, {
+    virt_lines = { { { footer_label(), "McpReviewInfo" } } },
+    virt_lines_above = true,
+  })
+end
 
 local function setup_highlights()
   local ok, base46_colors = pcall(require, "base46.colors")
@@ -323,10 +355,74 @@ function M.clear_preview(bufnr)
   end
 end
 
-function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progress_fn)
-  vim.api.nvim_set_current_buf(bufnr)
-  vim.api.nvim_win_set_cursor(0, { start_line, 0 })
+local present_review
 
+local function cleanup_active()
+  local cur = pending_review
+  if not cur then
+    return nil
+  end
+  pending_review = nil
+  if cur.bufnr and vim.api.nvim_buf_is_valid(cur.bufnr) then
+    vim.api.nvim_buf_clear_namespace(cur.bufnr, ns, 0, -1)
+    for _, key in ipairs(REVIEW_KEYS) do
+      pcall(vim.keymap.del, "n", key, { buffer = cur.bufnr })
+    end
+  end
+  if cur.progress_augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, cur.progress_augroup)
+  end
+  pcall(vim.cmd, "echo ''")
+  return cur
+end
+
+local function advance_queue()
+  if pending_review or #review_queue == 0 then
+    return
+  end
+  local next_entry = table.remove(review_queue, 1)
+  local cfg = require("agent-nvim").config or {}
+  if cfg.review_edits == false then
+    if next_entry.on_decision then
+      next_entry.on_decision("accept")
+    end
+    vim.schedule(advance_queue)
+    return
+  end
+  if not next_entry.bufnr or not vim.api.nvim_buf_is_valid(next_entry.bufnr) then
+    if next_entry.on_decision then
+      next_entry.on_decision("reject", "Buffer closed before review")
+    end
+    vim.schedule(advance_queue)
+    return
+  end
+  present_review(next_entry)
+end
+
+local function resolve_active(decision, reason)
+  local cur = cleanup_active()
+  if not cur then
+    return false
+  end
+  if cur.on_decision then
+    cur.on_decision(decision, reason)
+  end
+  vim.schedule(advance_queue)
+  return true
+end
+
+present_review = function(entry)
+  local bufnr = entry.bufnr
+  local start_line = entry.start_line
+  local old_lines = entry.old_lines
+  local new_lines = entry.new_lines
+  local on_decision = entry.on_decision
+  local progress_fn = entry.progress_fn
+
+  local util = require("agent-nvim.util")
+  util.show_buffer_in_code_window(bufnr, start_line, 0, { focus = true })
+
+  local max_row = math.max(0, vim.api.nvim_buf_line_count(bufnr) - 1)
   local extmark_ids = {}
   local hunks = compute_diff(old_lines, new_lines)
 
@@ -339,7 +435,8 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
     end
   end
 
-  local header_id = vim.api.nvim_buf_set_extmark(bufnr, ns, start_line - 1, 0, {
+  local header_row = math.max(0, math.min(start_line - 1, max_row))
+  local header_id = vim.api.nvim_buf_set_extmark(bufnr, ns, header_row, 0, {
     virt_lines = {
       {
         {
@@ -354,15 +451,15 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
 
   for _, hunk in ipairs(hunks) do
     if hunk.type == "context" then
-      local lnum = start_line + hunk.old_start - 2
+      local lnum = math.max(0, math.min(start_line + hunk.old_start - 2, max_row))
       local id = vim.api.nvim_buf_set_extmark(bufnr, ns, lnum, 0, {
         sign_text = " ",
         sign_hl_group = "McpReviewContext",
       })
       table.insert(extmark_ids, id)
     elseif hunk.type == "change" then
-      for i, line in ipairs(hunk.old_lines) do
-        local lnum = start_line + hunk.old_start + i - 3
+      for i, _ in ipairs(hunk.old_lines) do
+        local lnum = math.max(0, math.min(start_line + hunk.old_start + i - 3, max_row))
         local id = vim.api.nvim_buf_set_extmark(bufnr, ns, lnum, 0, {
           sign_text = "−",
           sign_hl_group = "McpReviewDelText",
@@ -406,9 +503,9 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
       if #hunk.new_lines > 0 then
         local virt = {}
         local do_wrap = vim.wo.wrap
-        local win_width = do_wrap
-            and (vim.api.nvim_win_get_width(0) - vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].textoff)
-          or 0
+        local win_info = vim.fn.getwininfo(vim.api.nvim_get_current_win())[1]
+        local textoff = win_info and win_info.textoff or 0
+        local win_width = do_wrap and (vim.api.nvim_win_get_width(0) - textoff) or 0
         for ni, line in ipairs(hunk.new_lines) do
           local old_counterpart = hunk.old_lines[ni]
           local chunks = intra_line_chunks(line, old_counterpart, "McpReviewAdd", "McpReviewAddEmph")
@@ -425,7 +522,7 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
         if #hunk.old_lines == 0 then
           anchor = start_line + hunk.old_start - 2
         end
-        anchor = math.max(0, math.min(anchor, vim.api.nvim_buf_line_count(bufnr) - 1))
+        anchor = math.max(0, math.min(anchor, max_row))
         local id = vim.api.nvim_buf_set_extmark(bufnr, ns, anchor, 0, {
           virt_lines = virt,
         })
@@ -435,21 +532,12 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
   end
 
   local last_old_line = start_line + #old_lines - 2
-  local footer_line = math.min(last_old_line + 1, vim.api.nvim_buf_line_count(bufnr) - 1)
-  footer_line = math.max(0, footer_line)
+  local footer_line = math.max(0, math.min(last_old_line + 1, max_row))
   local footer_id = vim.api.nvim_buf_set_extmark(bufnr, ns, footer_line, 0, {
-    virt_lines = {
-      { { "─── [a]ccept  [A]lways  [r]eject  [R]eason  [e]dit ───", "McpReviewInfo" } },
-    },
+    virt_lines = { { { footer_label(), "McpReviewInfo" } } },
     virt_lines_above = true,
   })
   table.insert(extmark_ids, footer_id)
-
-  pending_review = {
-    bufnr = bufnr,
-    extmark_ids = extmark_ids,
-    on_decision = on_decision,
-  }
 
   -- Emit progress notifications if client provided a progressToken
   local progress_augroup = nil
@@ -459,10 +547,21 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
     end
   end
 
+  pending_review = {
+    bufnr = bufnr,
+    start_line = start_line,
+    footer_line = footer_line,
+    footer_id = footer_id,
+    extmark_ids = extmark_ids,
+    on_decision = on_decision,
+    progress_augroup = nil,
+  }
+
   emit("Awaiting user review")
 
   if progress_fn then
     progress_augroup = vim.api.nvim_create_augroup("McpReviewProgress", { clear = true })
+    pending_review.progress_augroup = progress_augroup
     vim.api.nvim_create_autocmd("CursorHold", {
       group = progress_augroup,
       buffer = bufnr,
@@ -487,75 +586,117 @@ function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progr
     })
   end
 
-  vim.notify("MCP: edit pending review — [a]ccept [A]lways [r]eject [R]eason [e]dit", vim.log.levels.INFO)
-
-  local function cleanup()
-    if not pending_review then
-      return
-    end
-    vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
-    pcall(vim.keymap.del, "n", "a", { buffer = bufnr })
-    pcall(vim.keymap.del, "n", "A", { buffer = bufnr })
-    pcall(vim.keymap.del, "n", "r", { buffer = bufnr })
-    pcall(vim.keymap.del, "n", "R", { buffer = bufnr })
-    pcall(vim.keymap.del, "n", "e", { buffer = bufnr })
-    if progress_augroup then
-      pcall(vim.api.nvim_del_augroup_by_id, progress_augroup)
-      progress_augroup = nil
-    end
-    pending_review = nil
-    vim.cmd("echo ''")
-  end
+  local suffix = #review_queue > 0 and string.format(" (+%d queued)", #review_queue) or ""
+  vim.notify("MCP: edit pending review — [a]ccept [A]lways [r]eject [R]eason [e]dit" .. suffix, vim.log.levels.INFO)
 
   vim.keymap.set("n", "a", function()
-    local cb = pending_review and pending_review.on_decision
-    cleanup()
-    if cb then
-      cb("accept")
-    end
+    M.accept()
   end, { buffer = bufnr, nowait = true, desc = "Accept MCP edit" })
 
   vim.keymap.set("n", "A", function()
-    local cb = pending_review and pending_review.on_decision
-    cleanup()
-    require("agent-nvim").config.review_edits = false
-    vim.notify("MCP: auto-accepting all future edits this session", vim.log.levels.INFO)
-    if cb then
-      cb("accept")
-    end
+    M.accept_all()
   end, { buffer = bufnr, nowait = true, desc = "Accept and auto-accept future edits" })
 
   vim.keymap.set("n", "r", function()
-    local cb = pending_review and pending_review.on_decision
-    cleanup()
-    if cb then
-      cb("reject")
-    end
+    M.reject()
   end, { buffer = bufnr, nowait = true, desc = "Reject MCP edit" })
 
   vim.keymap.set("n", "R", function()
-    local cb = pending_review and pending_review.on_decision
-    cleanup()
-    if cb then
+    local cur = cleanup_active()
+    if cur and cur.on_decision then
       vim.ui.input({ prompt = "Reject reason: " }, function(reason)
         if reason and reason ~= "" then
-          cb("reject", reason)
+          cur.on_decision("reject", reason)
         else
-          cb("reject")
+          cur.on_decision("reject")
         end
+        vim.schedule(advance_queue)
       end)
+    else
+      vim.schedule(advance_queue)
     end
   end, { buffer = bufnr, nowait = true, desc = "Reject MCP edit with reason" })
 
   vim.keymap.set("n", "e", function()
-    local cb = pending_review and pending_review.on_decision
-    cleanup()
-    if cb then
-      cb("edit")
-    end
+    M.edit()
   end, { buffer = bufnr, nowait = true, desc = "Edit MCP suggestion" })
 
   vim.cmd("redraw")
+end
+
+function M.show_diff(bufnr, start_line, old_lines, new_lines, on_decision, progress_fn)
+  local entry = {
+    bufnr = bufnr,
+    start_line = start_line,
+    old_lines = old_lines,
+    new_lines = new_lines,
+    on_decision = on_decision,
+    progress_fn = progress_fn,
+  }
+  if pending_review then
+    table.insert(review_queue, entry)
+    if progress_fn then
+      progress_fn("Queued for user review")
+    end
+    refresh_active_footer()
+    vim.notify(string.format("MCP: edit queued for review (%d waiting)", #review_queue), vim.log.levels.INFO)
+    return
+  end
+  present_review(entry)
+end
+
+--- Accept the currently active pending edit review (and advance the queue).
+function M.accept()
+  if not resolve_active("accept") then
+    vim.notify("MCP: no pending edit review", vim.log.levels.WARN)
+    return false
+  end
+  return true
+end
+
+--- Accept the active edit, disable further prompts this session, and auto-accept all queued edits.
+function M.accept_all()
+  require("agent-nvim").config.review_edits = false
+  vim.notify("MCP: auto-accepting all future edits this session", vim.log.levels.INFO)
+  if not resolve_active("accept") then
+    vim.schedule(advance_queue)
+    return false
+  end
+  return true
+end
+
+--- Reject the currently active pending edit review (with optional reason) and advance the queue.
+function M.reject(reason)
+  local r = (type(reason) == "string" and reason ~= "") and reason or nil
+  if not resolve_active("reject", r) then
+    vim.notify("MCP: no pending edit review", vim.log.levels.WARN)
+    return false
+  end
+  return true
+end
+
+--- Open the active edit in "edit" mode (and advance the queue).
+function M.edit()
+  if not resolve_active("edit") then
+    vim.notify("MCP: no pending edit review", vim.log.levels.WARN)
+    return false
+  end
+  return true
+end
+
+--- Jump to the buffer and line of the currently active pending edit review.
+function M.focus()
+  if not pending_review or not vim.api.nvim_buf_is_valid(pending_review.bufnr) then
+    vim.notify("MCP: no pending edit review", vim.log.levels.WARN)
+    return false
+  end
+  require("agent-nvim.util").show_buffer_in_code_window(
+    pending_review.bufnr,
+    pending_review.start_line or 1,
+    0,
+    { focus = true }
+  )
+  return true
 end
 
 --- True when the review decision should be handed to the client instead of
@@ -650,20 +791,23 @@ function M.decision_from_responses(responses, key)
 end
 
 function M.has_pending()
-  return pending_review ~= nil
+  return pending_review ~= nil or #review_queue > 0
+end
+
+function M.pending_count()
+  return (pending_review and 1 or 0) + #review_queue
 end
 
 function M.cancel()
-  if pending_review then
-    local cb = pending_review.on_decision
-    local bufnr = pending_review.bufnr
-    vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
-    pcall(vim.keymap.del, "n", "a", { buffer = bufnr })
-    pcall(vim.keymap.del, "n", "r", { buffer = bufnr })
-    pcall(vim.keymap.del, "n", "e", { buffer = bufnr })
-    pending_review = nil
-    if cb then
-      cb("reject")
+  local cur = cleanup_active()
+  local queued = review_queue
+  review_queue = {}
+  if cur and cur.on_decision then
+    cur.on_decision("reject")
+  end
+  for _, entry in ipairs(queued) do
+    if entry.on_decision then
+      entry.on_decision("reject")
     end
   end
 end

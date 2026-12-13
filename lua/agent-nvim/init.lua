@@ -257,6 +257,22 @@ function M.setup(opts)
     require("agent-nvim.chat").close()
   end, { desc = "Close the active acp-chat session and terminate its agent process" })
 
+  vim.api.nvim_create_user_command("McpReviewAccept", function()
+    require("agent-nvim.review").accept()
+  end, { desc = "Accept the active pending MCP edit review" })
+
+  vim.api.nvim_create_user_command("McpReviewAcceptAll", function()
+    require("agent-nvim.review").accept_all()
+  end, { desc = "Accept active and queued MCP edit reviews and auto-accept future edits" })
+
+  vim.api.nvim_create_user_command("McpReviewReject", function(cmd_opts)
+    require("agent-nvim.review").reject(cmd_opts.args)
+  end, { desc = "Reject the active pending MCP edit review (optional reason)", nargs = "?" })
+
+  vim.api.nvim_create_user_command("McpReviewFocus", function()
+    require("agent-nvim.review").focus()
+  end, { desc = "Jump to the buffer/line of the active pending MCP edit review" })
+
   vim.keymap.set("n", "<leader>aa", function()
     require("agent-nvim.chat").open()
   end, { desc = "Open acp-chat" })
