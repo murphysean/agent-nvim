@@ -65,6 +65,10 @@ registry.register("cursor_set", {
         type = "string",
         description = "Optional file path to show and move cursor in.",
       },
+      path = {
+        type = "string",
+        description = "Alias for 'file'.",
+      },
       buffer = {
         type = "integer",
         description = "Optional buffer number.",
@@ -74,12 +78,13 @@ registry.register("cursor_set", {
   },
 }, function(args)
   local bufnr = args.buffer
-  if not bufnr and args.file then
-    local filepath, err = buffer_io.resolve_path(args.file)
+  local raw_path = args.path or args.file
+  if not bufnr and raw_path then
+    local filepath, err = buffer_io.resolve_path(raw_path)
     if not filepath then
       error(err)
     end
-    local ensured, buf_err = buffer_io.ensure_buffer(filepath, { display_path = args.file })
+    local ensured, buf_err = buffer_io.ensure_buffer(filepath, { display_path = raw_path })
     if not ensured then
       error(buf_err)
     end
@@ -87,9 +92,14 @@ registry.register("cursor_set", {
   end
   bufnr = bufnr or util.code_buf()
   local col = math.max(0, (args.column or 1) - 1)
-  util.show_buffer_in_code_window(bufnr, args.line, col, { focus = false })
+  local win = util.show_buffer_in_code_window(bufnr, args.line, col, { focus = false })
+  local actual_line, actual_col = args.line, col
+  if win and vim.api.nvim_win_is_valid(win) then
+    local pos = vim.api.nvim_win_get_cursor(win)
+    actual_line, actual_col = pos[1], pos[2]
+  end
   local rel = buffer_io.rel_path(vim.api.nvim_buf_get_name(bufnr))
-  return string.format("Cursor -> %s:%d:%d", rel, args.line, args.column or 1)
+  return string.format("Cursor -> %s:%d:%d", rel, actual_line, actual_col + 1)
 end)
 
 registry.register("search", {
@@ -220,10 +230,16 @@ registry.register("mark_set", {
     required = { "mark" },
   },
 }, function(args)
+  if type(args.mark) ~= "string" or not args.mark:match("^[a-zA-Z]$") then
+    error("Invalid mark name '" .. tostring(args.mark) .. "': must be a single letter a-z (local) or A-Z (global)")
+  end
   local bufnr, cur_line = util.code_cursor(args.buffer)
   local line = args.line or cur_line
   local col = args.column or 0
-  vim.api.nvim_buf_set_mark(bufnr, args.mark, line, col, {})
+  local ok = vim.api.nvim_buf_set_mark(bufnr, args.mark, line, col, {})
+  if not ok then
+    error(string.format("Failed to set mark '%s' at L%d:%d", args.mark, line, col))
+  end
   return string.format("Mark '%s' -> L%d:%d", args.mark, line, col)
 end)
 

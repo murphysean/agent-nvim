@@ -138,9 +138,60 @@ local function default_buflisted()
   return true
 end
 
+local function stat_mtime_key(stat)
+  if not stat or not stat.mtime then
+    return nil
+  end
+  return string.format("%d:%d:%d", stat.mtime.sec or 0, stat.mtime.nsec or 0, stat.size or 0)
+end
+
+local function refresh_unmodified_if_stale(bufnr, filepath, stat)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not vim.api.nvim_buf_is_loaded(bufnr) then
+    return
+  end
+  if vim.bo[bufnr].modified or not stat or stat.type ~= "file" then
+    return
+  end
+  local disk_key = stat_mtime_key(stat)
+  local recorded = vim.b[bufnr].agent_nvim_disk_mtime
+  if recorded == nil then
+    -- Buffer was opened outside buffer_io (e.g. by the user); let Neovim's
+    -- checktime detect any external change, and also compare against disk.
+    pcall(vim.cmd, "silent! checktime " .. bufnr)
+    if not vim.bo[bufnr].modified then
+      local ok_f, disk_lines = pcall(vim.fn.readfile, filepath)
+      if ok_f and type(disk_lines) == "table" then
+        local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+        local same = (#disk_lines == #buf_lines)
+        if same then
+          for i = 1, #disk_lines do
+            if disk_lines[i] ~= buf_lines[i] then
+              same = false
+              break
+            end
+          end
+        end
+        if not same then
+          pcall(vim.api.nvim_buf_call, bufnr, function()
+            vim.cmd("silent! edit!")
+          end)
+        end
+      end
+    end
+    vim.b[bufnr].agent_nvim_disk_mtime = disk_key
+  elseif disk_key ~= recorded then
+    pcall(vim.api.nvim_buf_call, bufnr, function()
+      vim.cmd("silent! edit!")
+    end)
+    local after_stat = uv.fs_stat(filepath)
+    vim.b[bufnr].agent_nvim_disk_mtime = stat_mtime_key(after_stat) or disk_key
+  end
+end
+
 --- Ensure a loaded Neovim buffer exists for `filepath`.
 ---   1. If an open buffer already matches `filepath` (even an unsaved new buffer
----      not yet written to disk!), ensures it is loaded and returns it.
+---      not yet written to disk!), ensures it is loaded and refreshes from disk
+---      if the buffer is unmodified and the file changed externally.
 ---   2. Otherwise verifies `filepath` on disk (unless `opts.create == true`),
 ---      adds it via `bufadd`, configures `buflisted`, and loads it via `bufload`.
 --- Returns bufnr, err, meta ({ opened = bool, on_disk = bool, modified = bool }).
@@ -156,6 +207,11 @@ function M.ensure_buffer(filepath, opts)
   if bufnr then
     if not vim.api.nvim_buf_is_loaded(bufnr) then
       vim.fn.bufload(bufnr)
+      if on_disk then
+        vim.b[bufnr].agent_nvim_disk_mtime = stat_mtime_key(stat)
+      end
+    elseif on_disk then
+      refresh_unmodified_if_stale(bufnr, filepath, stat)
     end
     return bufnr, nil, {
       opened = false,
@@ -186,6 +242,9 @@ function M.ensure_buffer(filepath, opts)
     pcall(vim.cmd, "redrawtabline")
   end
   vim.fn.bufload(bufnr)
+  if on_disk then
+    vim.b[bufnr].agent_nvim_disk_mtime = stat_mtime_key(stat)
+  end
 
   -- Ensure filetype detection runs on newly loaded buffers so Treesitter and
   -- configured LSP servers attach automatically.

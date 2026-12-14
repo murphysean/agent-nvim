@@ -15,14 +15,15 @@ local function resolve_target_buffer(args, opts)
     return args.buffer
   end
 
-  if args.file then
-    local filepath, err = buffer_io.resolve_path(args.file, { allow_outside = opts.allow_outside })
+  local raw_path = args.path or args.file
+  if raw_path then
+    local filepath, err = buffer_io.resolve_path(raw_path, { allow_outside = opts.allow_outside })
     if not filepath then
       error(err)
     end
     local bufnr, buf_err = buffer_io.ensure_buffer(filepath, {
       create = opts.create,
-      display_path = args.file,
+      display_path = raw_path,
     })
     if not bufnr then
       error(buf_err)
@@ -126,6 +127,10 @@ registry.register("buffer_get_content", {
       file = {
         type = "string",
         description = "File path (alternative to buffer number). Opens the file if not already open.",
+      },
+      path = {
+        type = "string",
+        description = "Alias for 'file'.",
       },
       start_line = {
         type = "integer",
@@ -263,6 +268,10 @@ registry.register("buffer_edit", {
       file = {
         type = "string",
         description = "File path (alternative to buffer number). Opens the file if not already open.",
+      },
+      path = {
+        type = "string",
+        description = "Alias for 'file'.",
       },
       before = {
         type = "string",

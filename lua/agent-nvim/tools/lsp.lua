@@ -256,6 +256,12 @@ registry.register("lsp_get_clients", {
 }, function(args)
   local bufnr = resolve_lsp_target(args)
   local clients = vim.lsp.get_clients({ bufnr = bufnr })
+  if #clients == 0 and #vim.lsp.get_clients() > 0 then
+    vim.wait(1000, function()
+      return vim.api.nvim_buf_is_valid(bufnr) and #vim.lsp.get_clients({ bufnr = bufnr }) > 0
+    end, 25)
+    clients = vim.lsp.get_clients({ bufnr = bufnr })
+  end
   if #clients == 0 then
     return "No active LSP clients"
   end

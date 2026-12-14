@@ -69,6 +69,8 @@ boot() {
   for _ in $(seq 1 300); do
     if [ -e "$dir/ready.json" ]; then
       URL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["url"])' "$dir/ready.json")
+      AGENT_NVIM_CONFORMANCE_TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("token") or "")' "$dir/ready.json")
+      export AGENT_NVIM_CONFORMANCE_TOKEN
       return 0
     fi
     sleep 0.1

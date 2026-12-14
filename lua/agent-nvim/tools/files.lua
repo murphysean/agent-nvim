@@ -369,14 +369,41 @@ registry.register("run", {
   local cwd = buffer_io.get_workspace()
   local timeout = args.timeout or 30000
 
-  local result = vim.system({ "sh", "-c", args.command }, { text = true, cwd = cwd, timeout = timeout }):wait()
+  local stdout_chunks = {}
+  local stderr_chunks = {}
+  local timed_out = false
+  local obj = vim.system({ "sh", "-c", args.command }, {
+    text = true,
+    cwd = cwd,
+    timeout = timeout,
+    stdout = function(_, data)
+      if data then
+        table.insert(stdout_chunks, data)
+      end
+    end,
+    stderr = function(_, data)
+      if data then
+        table.insert(stderr_chunks, data)
+      end
+    end,
+  })
+  local result = obj:wait(timeout)
+  if not result then
+    timed_out = true
+    pcall(obj.kill, obj, "sigkill")
+  elseif result.code == 124 then
+    timed_out = true
+  end
+
+  local stdout_str = (result and result.stdout) or table.concat(stdout_chunks)
+  local stderr_str = (result and result.stderr) or table.concat(stderr_chunks)
 
   local output = {}
-  if result.stdout and result.stdout ~= "" then
-    table.insert(output, (result.stdout:gsub("\n$", "")))
+  if stdout_str and stdout_str ~= "" then
+    table.insert(output, (stdout_str:gsub("\n$", "")))
   end
-  if result.stderr and result.stderr ~= "" then
-    table.insert(output, "stderr:\n" .. (result.stderr:gsub("\n$", "")))
+  if stderr_str and stderr_str ~= "" then
+    table.insert(output, "stderr:\n" .. (stderr_str:gsub("\n$", "")))
   end
 
   local raw_text = table.concat(output, "\n")
@@ -385,6 +412,10 @@ registry.register("run", {
     verbose = args.verbose == true,
     empty = "(no output)",
   })
+
+  if timed_out then
+    return string.format("timed out after %dms\n%s", timeout, body)
+  end
 
   return string.format("exit %d\n%s", result.code or -1, body)
 end)

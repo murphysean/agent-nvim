@@ -97,7 +97,11 @@ vim.defer_fn(function()
   local path = lockfile.path()
   local info = path and vim.fn.filereadable(path) == 1 and read_json(path) or {}
   local out = assert(io.open(dir .. "/ready.json", "w"))
-  out:write(vim.json.encode({ url = info.url, pid = vim.fn.getpid() }))
+  out:write(vim.json.encode({
+    url = info.url,
+    token = info.authToken or require("agent-nvim.server").auth_token(),
+    pid = vim.fn.getpid(),
+  }))
   out:close()
 
   if stop_ms > 500 then

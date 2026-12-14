@@ -7,6 +7,7 @@ to it and reads JSON or SSE back.
 
 import http.client
 import json
+import os
 import socket
 import sys
 import time
@@ -85,11 +86,12 @@ class Checker:
 class Client:
     """Minimal MCP-over-HTTP client for the probe suites."""
 
-    def __init__(self, url):
+    def __init__(self, url, token=None):
         parts = urllib.parse.urlparse(url if url.endswith("/mcp") else url + "/mcp")
         self.host = parts.hostname
         self.port = parts.port or 80
         self.path = parts.path
+        self.token = token if token is not None else os.environ.get("AGENT_NVIM_CONFORMANCE_TOKEN", "")
 
     def post(self, body, method=DERIVE, name=None, version=MV, headers=None, raw=None):
         """POST a JSON-RPC body.
@@ -102,6 +104,8 @@ class Client:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
+        if self.token:
+            hdrs["Authorization"] = "Bearer " + self.token
         if method is DERIVE:
             method = body.get("method")
         if method is not OMIT:
@@ -159,6 +163,8 @@ class Stream:
             "Mcp-Method": method,
             "Content-Length": str(len(data.encode())),
         }
+        if getattr(client, "token", ""):
+            hdrs["Authorization"] = "Bearer " + client.token
         if name is not None:
             hdrs["Mcp-Name"] = name
         head = "POST %s HTTP/1.1\r\nHost: %s:%d\r\n" % (client.path, client.host, client.port)

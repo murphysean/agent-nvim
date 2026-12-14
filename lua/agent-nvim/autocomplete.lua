@@ -63,18 +63,18 @@ end
 ---@param hint string|nil Optional user instruction (e.g. "implement error handling")
 ---@param visual boolean|nil Whether invoked from visual mode
 function M.complete(hint, visual)
-  local sessions = require("agent-nvim.sessions")
-  local sampling = require("agent-nvim.mcp.sampling")
+  local backend = require("agent-nvim.assist_backend")
   local context_mod = require("agent-nvim.prompts.context")
   local templates = require("agent-nvim.prompts.template_engine")
 
-  local session_list = sessions.list()
-  if #session_list == 0 then
-    vim.notify("No active MCP session — is Goose connected?", vim.log.levels.WARN)
+  local resolved = backend.resolve()
+  if not resolved then
+    vim.notify(
+      "No AI backend available — connect an MCP client with sampling or configure config.acp.command",
+      vim.log.levels.WARN
+    )
     return
   end
-
-  local session_id = session_list[1].id
 
   -- Snapshot buffer state before async call
   local buf = vim.api.nvim_get_current_buf()
@@ -120,24 +120,13 @@ function M.complete(hint, visual)
   -- User message
   local user_msg = hint or "Complete the code at the cursor position."
 
-  vim.notify(string.format("Requesting AI completion [%s]...", mode), vim.log.levels.INFO)
+  vim.notify(string.format("Requesting AI completion [%s via %s]...", mode, resolved), vim.log.levels.INFO)
 
-  sampling.create_message({
-    messages = {
-      { role = "user", content = { type = "text", text = user_msg } },
-    },
-    systemPrompt = system,
-    maxTokens = 512,
-  }, function(result, sampling_err)
+  backend.send(system, user_msg, function(text, backend_err)
     vim.schedule(function()
-      if sampling_err then
-        vim.notify("Completion error: " .. vim.inspect(sampling_err), vim.log.levels.ERROR)
+      if backend_err then
+        vim.notify("Completion error: " .. tostring(backend_err), vim.log.levels.ERROR)
         return
-      end
-
-      local text = nil
-      if result and result.content then
-        text = result.content.text
       end
 
       if not text or text == "" then
@@ -212,7 +201,7 @@ function M.complete(hint, visual)
 
       vim.notify(string.format("Completion applied (%d lines, %s mode)", #new_lines, mode), vim.log.levels.INFO)
     end)
-  end, session_id)
+  end)
 end
 
 return M

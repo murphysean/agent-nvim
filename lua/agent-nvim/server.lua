@@ -34,10 +34,33 @@ local function get_cors_headers(request)
     ["Access-Control-Allow-Methods"] = "POST, GET, DELETE, OPTIONS",
     -- 2026-07-28 mirrors request metadata into headers; legacy clients use
     -- Mcp-Session-Id. Both must survive preflight.
-    ["Access-Control-Allow-Headers"] = "Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
+    ["Access-Control-Allow-Headers"] = "Authorization, Content-Type, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name",
     ["Access-Control-Expose-Headers"] = "Mcp-Session-Id",
     ["Vary"] = "Origin",
   }
+end
+
+local function constant_time_eq(a, b)
+  if type(a) ~= "string" or type(b) ~= "string" or #a ~= #b then
+    return false
+  end
+  local diff = 0
+  for i = 1, #a do
+    diff = bit.bor(diff, bit.bxor(a:byte(i), b:byte(i)))
+  end
+  return diff == 0
+end
+
+local function is_authorized(request)
+  if not auth_token or auth_token == "" then
+    return true
+  end
+  local header = request and request.headers and request.headers["authorization"] or ""
+  local provided = header:match("^[Bb][Ee][Aa][Rr][Ee][Rr]%s+(.+)$")
+  if not provided then
+    return false
+  end
+  return constant_time_eq(vim.trim(provided), auth_token)
 end
 
 local function merge_headers(base, extra)
@@ -78,6 +101,21 @@ local function handle_request(request, conn)
         ["Content-Type"] = "application/json",
       }),
       json.encode({ error = "Not found" })
+    )
+    return
+  end
+
+  if not is_authorized(request) then
+    conn:respond(
+      401,
+      merge_headers(cors, {
+        ["Content-Type"] = "application/json",
+        ["WWW-Authenticate"] = "Bearer",
+      }),
+      json.encode({
+        jsonrpc = "2.0",
+        error = { code = -32001, message = "Unauthorized: missing or invalid Bearer token" },
+      })
     )
     return
   end

@@ -17,6 +17,7 @@ local state = {
   code_win = nil,
   annotated_bufs = {},
   saved_maps = {},
+  saved_qf = nil,
   augroup = nil,
   showing_summary = false,
 }
@@ -355,6 +356,10 @@ local function render_card()
 end
 
 local function populate_quickfix(tour)
+  local ok_prev, prev = pcall(vim.fn.getqflist, { all = 1 })
+  if ok_prev and type(prev) == "table" then
+    state.saved_qf = prev
+  end
   local items = {}
   for i, stop in ipairs(tour.stops) do
     table.insert(items, {
@@ -364,7 +369,7 @@ local function populate_quickfix(tour)
       text = string.format("[%d/%d] %s", i, #tour.stops, stop.title),
     })
   end
-  pcall(vim.fn.setqflist, {}, " ", { title = "Tour: " .. tour.title, items = items })
+  pcall(vim.fn.setqflist, {}, "r", { title = "Tour: " .. tour.title, items = items })
 end
 
 --- Start a new interactive code tour from `spec`.
@@ -668,6 +673,14 @@ function M.close()
   clear_annotations()
   destroy_card()
   restore_keymaps()
+  if state.saved_qf then
+    local prev = state.saved_qf
+    state.saved_qf = nil
+    pcall(vim.fn.setqflist, {}, "r", {
+      title = prev.title or "",
+      items = prev.items or {},
+    })
+  end
   if state.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, state.augroup)
     state.augroup = nil

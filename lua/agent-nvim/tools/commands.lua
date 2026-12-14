@@ -268,13 +268,29 @@ registry.register("keymap_list", {
   local verbose = args.verbose == true
   local lines = {}
 
+  local function format_lhs(raw_lhs)
+    if type(raw_lhs) ~= "string" then
+      return ""
+    end
+    -- Render leading Space/Tab explicitly so `<leader>ac` doesn't look like bare `ac`.
+    local s = raw_lhs:gsub("^ ", "<Space>"):gsub("^\t", "<Tab>")
+    return s
+  end
+
   for _, map in ipairs(maps) do
-    local lhs = map.lhs or ""
+    local lhs = format_lhs(map.lhs or "")
     local rhs = map.rhs or (map.callback and "<Lua>") or ""
     local desc = map.desc or ""
+    local source = ""
+    if type(map.callback) == "function" then
+      local info = debug.getinfo(map.callback, "S")
+      if info and type(info.source) == "string" then
+        source = info.source
+      end
+    end
     local keep = true
     if needle then
-      local hay = (lhs .. " " .. desc .. " " .. rhs):lower()
+      local hay = (lhs .. " " .. desc .. " " .. rhs .. " " .. source):lower()
       keep = hay:find(needle, 1, true) ~= nil
     end
     if keep then
