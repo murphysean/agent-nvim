@@ -58,11 +58,16 @@ function Session:_build_mcp_servers()
     local server = require("agent-nvim.server")
     local url = server.url()
     if url then
+      local headers = {}
+      local token = server.auth_token()
+      if token and token ~= "" then
+        table.insert(headers, { name = "Authorization", value = "Bearer " .. token })
+      end
       table.insert(servers, {
         name = "agent-nvim",
         type = "http",
         url = url,
-        headers = {},
+        headers = headers,
       })
     else
       local servername = vim.v.servername
