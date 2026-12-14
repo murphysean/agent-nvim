@@ -106,14 +106,48 @@ local function build_prompt()
   end
 
   local tag = "[" .. table.concat(plain_parts, " · ") .. "]"
-  local hint = ""
-  local hint_plain = ""
-  if busy then
-    hint = ANSI.dim .. " (Enter:queue ^G:steer ^C:stop)" .. ANSI.reset
-    hint_plain = " (Enter:queue ^G:steer ^C:stop)"
-  end
+  return color .. tag .. ANSI.reset .. " > ", tag .. " > "
+end
 
-  return color .. tag .. ANSI.reset .. hint .. " > ", tag .. hint_plain .. " > "
+local function composer_winbar()
+  local chat = sessions.active()
+  if not chat then
+    return "%#WinBar# acp-input %#Comment# · Enter:send  ^J:newline  ^G:steer  ^C:clear  /help  q:hide%*"
+  end
+  local sess = chat.session
+  local state = sess and sess:state() or "idle"
+  local busy = sess and sess:is_busy() or false
+  local qcount = chat.pending_queue and #chat.pending_queue or 0
+  local paused = chat.queue_paused
+
+  local parts = { "%#WinBar# acp-input #" .. chat.id .. " " }
+  if busy then
+    table.insert(parts, "%#DiagnosticWarn#[streaming]%* ")
+  elseif state ~= "ready" then
+    table.insert(parts, "%#Comment#[" .. state .. "]%* ")
+  end
+  if qcount > 0 then
+    table.insert(parts, string.format("%%#DiagnosticInfo#[%d queued%s]%%* ", qcount, paused and " paused" or ""))
+  end
+  if busy then
+    table.insert(parts, "%#Comment#· Enter:queue  ^G:steer  ^C:stop  /pop  q:hide%*")
+  else
+    table.insert(parts, "%#Comment#· Enter:send  ^J:newline  ^G:steer  ^C:clear  /help  q:hide%*")
+  end
+  return table.concat(parts, "")
+end
+
+local function sync_composer_winbar()
+  local win = composer.win
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    if composer.buf and vim.api.nvim_buf_is_valid(composer.buf) then
+      local wid = vim.fn.bufwinid(composer.buf)
+      win = wid ~= -1 and wid or nil
+    end
+  end
+  if win and vim.api.nvim_win_is_valid(win) then
+    pcall(vim.api.nvim_set_option_value, "winbar", composer_winbar(), { win = win })
+  end
 end
 
 --- Return `(width, height)` of the virtual terminal grid in columns and rows.
@@ -232,6 +266,7 @@ end
 --- soft-wrapped lines wider than the terminal and multi-line (`\n`) drafts
 --- without duplicating wrapped rows.
 function M.redraw()
+  sync_composer_winbar()
   if not composer.chan or composer.chan <= 0 then
     return
   end
@@ -810,6 +845,7 @@ local function configure_composer_win(win)
   pcall(vim.api.nvim_set_option_value, "signcolumn", "no", { win = win })
   pcall(vim.api.nvim_set_option_value, "foldcolumn", "0", { win = win })
   pcall(vim.api.nvim_set_option_value, "wrap", false, { win = win })
+  pcall(vim.api.nvim_set_option_value, "winbar", composer_winbar(), { win = win })
 end
 
 local function attach_virtual_term(buf)
@@ -831,12 +867,6 @@ local function attach_virtual_term(buf)
     end,
   })
   vim.bo[buf].buflisted = false
-  term_write(
-    ANSI.dim
-      .. "  acp-chat composer · Enter: send/queue · Ctrl-G: steer · /help for commands"
-      .. ANSI.reset
-      .. "\r\n"
-  )
   M.redraw()
 end
 
