@@ -536,12 +536,20 @@ local function handle_slash_command(text)
       end
     end
     return true
+  elseif cmd == "exit" or cmd == "hide" or cmd == "quit" then
+    pcall(vim.cmd, "stopinsert")
+    ui.hide()
+    return true
+  elseif cmd == "close" then
+    pcall(vim.cmd, "stopinsert")
+    chat_mod.close()
+    return true
   elseif cmd == "help" or cmd == "h" or cmd == "?" then
     term_write(
       clear_prompt_block()
         .. ANSI.dim
         .. "  Enter: send/queue · Ctrl-G: steer now · Ctrl-J / \\+Enter: newline · Ctrl-C: clear/cancel\r\n"
-        .. "  /steer <msg> · /pop · /resume · /clear-queue · /cancel · /new · /next · /prev · /thinking · /context"
+        .. "  /steer <msg> · /pop · /resume · /clear-queue · /cancel · /new · /next · /prev · /thinking · /context · /exit · /close"
         .. ANSI.reset
         .. "\r\n"
     )
