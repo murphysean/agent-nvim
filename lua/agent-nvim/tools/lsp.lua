@@ -74,10 +74,22 @@ end
 
 --- Return a clear diagnostic message when no LSP client is attached to `bufnr`,
 --- or nil when at least one client is attached.
+--- When workspace LSP clients are already running (e.g. a newly opened file
+--- whose FileType autocmd is still attaching), waits briefly before giving up.
 local function check_lsp_attached(bufnr)
   local clients = vim.lsp.get_clients({ bufnr = bufnr })
   if #clients > 0 then
     return nil
+  end
+  local active = vim.lsp.get_clients()
+  if #active > 0 then
+    vim.wait(1500, function()
+      return vim.api.nvim_buf_is_valid(bufnr) and #vim.lsp.get_clients({ bufnr = bufnr }) > 0
+    end, 25)
+    clients = vim.lsp.get_clients({ bufnr = bufnr })
+    if #clients > 0 then
+      return nil
+    end
   end
   local name = vim.api.nvim_buf_get_name(bufnr)
   local rel = name ~= "" and buffer_io.rel_path(name) or ("[buf #" .. tostring(bufnr) .. "]")
@@ -85,21 +97,78 @@ local function check_lsp_attached(bufnr)
   if ft == "" then
     ft = "none"
   end
-  local active = vim.lsp.get_clients()
-  local hint = ""
   if #active > 0 then
     local names = {}
     for _, c in ipairs(active) do
       table.insert(names, c.name)
     end
-    hint = "; active workspace clients: " .. table.concat(names, ", ")
+    return string.format(
+      "No LSP client attached to '%s' yet (filetype=%s; active workspace clients: %s — client may still be attaching, retry shortly or check :LspInfo).",
+      rel,
+      ft,
+      table.concat(names, ", ")
+    )
   end
-  return string.format(
-    "No LSP client attached to '%s' (filetype=%s%s). Attach a client or check :LspInfo.",
-    rel,
-    ft,
-    hint
-  )
+  return string.format("No LSP client attached to '%s' (filetype=%s). Attach a client or check :LspInfo.", rel, ft)
+end
+
+--- Collect file paths touched by an LSP WorkspaceEdit and optionally save their
+--- modified buffers to disk. Returns (files_rel, status_string).
+local function finalize_workspace_edit(edit, should_save)
+  local seen = {}
+  local files = {}
+  local function record_uri(uri)
+    if type(uri) ~= "string" or seen[uri] then
+      return
+    end
+    seen[uri] = true
+    local fname = vim.uri_to_fname(uri)
+    table.insert(files, { fname = fname, rel = buffer_io.rel_path(fname) })
+  end
+
+  if type(edit) == "table" then
+    if type(edit.changes) == "table" then
+      for uri in pairs(edit.changes) do
+        record_uri(uri)
+      end
+    end
+    if type(edit.documentChanges) == "table" then
+      for _, dc in ipairs(edit.documentChanges) do
+        if type(dc) == "table" then
+          if dc.textDocument and dc.textDocument.uri then
+            record_uri(dc.textDocument.uri)
+          elseif dc.newUri then
+            record_uri(dc.newUri)
+          elseif dc.uri then
+            record_uri(dc.uri)
+          end
+        end
+      end
+    end
+  end
+
+  local rels = {}
+  local save_errors = {}
+  for _, f in ipairs(files) do
+    table.insert(rels, f.rel)
+    if should_save then
+      local b = vim.fn.bufnr(f.fname)
+      if b ~= -1 and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified then
+        local ok_w, werr = pcall(vim.api.nvim_buf_call, b, function()
+          vim.cmd("silent write")
+        end)
+        if not ok_w then
+          table.insert(save_errors, f.rel .. ": " .. tostring(werr))
+        end
+      end
+    end
+  end
+
+  local status = should_save and "saved" or "unsaved in buffers"
+  if #save_errors > 0 then
+    status = "save errors: " .. table.concat(save_errors, "; ")
+  end
+  return rels, status
 end
 
 --- Convert Neovim `vim.diagnostic.get` entries into spec-compliant LSP
@@ -820,61 +889,9 @@ registry.register("lsp_rename", {
       local client = vim.lsp.get_client_by_id(client_id)
       local enc = (client and client.offset_encoding) or get_offset_encoding(bufnr)
       vim.lsp.util.apply_workspace_edit(server_result.result, enc)
-
-      -- Collect touched URIs from both `changes` and `documentChanges`.
-      local seen = {}
-      local files = {}
-      local function record_uri(uri)
-        if type(uri) ~= "string" or seen[uri] then
-          return
-        end
-        seen[uri] = true
-        local fname = vim.uri_to_fname(uri)
-        table.insert(files, { fname = fname, rel = buffer_io.rel_path(fname) })
-      end
-
-      if type(server_result.result.changes) == "table" then
-        for uri in pairs(server_result.result.changes) do
-          record_uri(uri)
-        end
-      end
-      if type(server_result.result.documentChanges) == "table" then
-        for _, dc in ipairs(server_result.result.documentChanges) do
-          if type(dc) == "table" then
-            if dc.textDocument and dc.textDocument.uri then
-              record_uri(dc.textDocument.uri)
-            elseif dc.newUri then
-              record_uri(dc.newUri)
-            elseif dc.uri then
-              record_uri(dc.uri)
-            end
-          end
-        end
-      end
-
-      local rels = {}
-      local save_errors = {}
-      for _, f in ipairs(files) do
-        table.insert(rels, f.rel)
-        if should_save then
-          local b = vim.fn.bufnr(f.fname)
-          if b ~= -1 and vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified then
-            local ok_w, werr = pcall(vim.api.nvim_buf_call, b, function()
-              vim.cmd("silent write")
-            end)
-            if not ok_w then
-              table.insert(save_errors, f.rel .. ": " .. tostring(werr))
-            end
-          end
-        end
-      end
-
-      local status = should_save and "saved" or "unsaved in buffers"
-      if #save_errors > 0 then
-        status = "save errors: " .. table.concat(save_errors, "; ")
-      end
+      local rels, status = finalize_workspace_edit(server_result.result, should_save)
       local list = #rels > 0 and (": " .. table.concat(rels, ", ")) or ""
-      return string.format("Renamed to '%s' across %d file(s) (%s)%s", args.new_name, #files, status, list)
+      return string.format("Renamed to '%s' across %d file(s) (%s)%s", args.new_name, #rels, status, list)
     end
   end
 
@@ -920,6 +937,10 @@ registry.register("lsp_code_actions", {
       apply_first = {
         type = "boolean",
         description = "Automatically apply the first available action. Default false.",
+      },
+      save = {
+        type = "boolean",
+        description = "Write modified buffers to disk after applying a code action edit. Default true.",
       },
     },
   },
@@ -1006,8 +1027,14 @@ registry.register("lsp_code_actions", {
       end
     end
     local enc = (client and client.offset_encoding) or get_offset_encoding(bufnr)
+    local should_save = args.save ~= false
+    local edit_suffix = ""
     if action.edit then
       vim.lsp.util.apply_workspace_edit(action.edit, enc)
+      local rels, status = finalize_workspace_edit(action.edit, should_save)
+      if #rels > 0 then
+        edit_suffix = string.format(" (%s: %s)", status, table.concat(rels, ", "))
+      end
     end
     if action.command then
       local cmd = type(action.command) == "table" and action.command or action
@@ -1018,7 +1045,7 @@ registry.register("lsp_code_actions", {
         }, 5000, bufnr)
       end
     end
-    return "Applied action: " .. chosen.title
+    return "Applied action: " .. chosen.title .. edit_suffix
   end
 
   local lines = {}

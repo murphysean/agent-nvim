@@ -2,6 +2,35 @@ local registry = require("agent-nvim.mcp.registry")
 local util = require("agent-nvim.util")
 local format = require("agent-nvim.tools.format")
 
+local closed_terminals = {}
+local closed_order = {}
+local MAX_CLOSED_CACHE = 32
+
+local function snapshot_closed_terminal(bufnr, exit_code)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  if vim.bo[bufnr].buftype ~= "terminal" and not vim.b[bufnr].agent_nvim_tool_term then
+    return
+  end
+  local ok_lines, lines = pcall(vim.api.nvim_buf_get_lines, bufnr, 0, -1, false)
+  local prev = closed_terminals[bufnr]
+  local code = type(exit_code) == "number" and exit_code
+    or vim.b[bufnr].agent_nvim_term_exit_code
+    or (prev and prev.exit_code)
+  if not prev then
+    table.insert(closed_order, bufnr)
+    if #closed_order > MAX_CLOSED_CACHE then
+      local oldest = table.remove(closed_order, 1)
+      closed_terminals[oldest] = nil
+    end
+  end
+  closed_terminals[bufnr] = {
+    exit_code = code,
+    lines = (ok_lines and type(lines) == "table") and lines or (prev and prev.lines) or {},
+  }
+end
+
 local term_status_group = vim.api.nvim_create_augroup("agent_nvim_term_status", { clear = true })
 vim.api.nvim_create_autocmd("TermClose", {
   group = term_status_group,
@@ -12,6 +41,15 @@ vim.api.nvim_create_autocmd("TermClose", {
       if type(status) == "number" then
         vim.b[ev.buf].agent_nvim_term_exit_code = status
       end
+      snapshot_closed_terminal(ev.buf, status)
+    end
+  end,
+})
+vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+  group = term_status_group,
+  callback = function(ev)
+    if ev.buf and vim.api.nvim_buf_is_valid(ev.buf) then
+      snapshot_closed_terminal(ev.buf, nil)
     end
   end,
 })
@@ -42,14 +80,7 @@ local function terminal_exit_status(bufnr)
   return false, nil
 end
 
-local function format_terminal_tail(bufnr, max_lines, verbose, status_note)
-  local exited, code = terminal_exit_status(bufnr)
-  local state_tag = exited and (code ~= nil and ("exited " .. tostring(code)) or "exited") or "running"
-  if status_note and status_note ~= "" then
-    state_tag = state_tag .. ", " .. status_note
-  end
-
-  local all = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+local function format_lines_tail(bufnr, all, state_tag, max_lines, verbose)
   local last_nonblank = #all
   while last_nonblank > 0 and all[last_nonblank]:match("^%s*$") do
     last_nonblank = last_nonblank - 1
@@ -86,6 +117,30 @@ local function format_terminal_tail(bufnr, max_lines, verbose, status_note)
     table.insert(out, format.clip_line(all[i], 300, false))
   end
   return table.concat(out, "\n")
+end
+
+local function format_terminal_tail(bufnr, max_lines, verbose, status_note)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    local snap = closed_terminals[bufnr]
+    if snap then
+      local tag = snap.exit_code ~= nil and ("exited " .. tostring(snap.exit_code)) or "exited"
+      tag = tag .. ", buffer closed on exit"
+      if status_note and status_note ~= "" and status_note ~= "closed" then
+        tag = tag .. ", " .. status_note
+      end
+      return format_lines_tail(bufnr, snap.lines or {}, tag, max_lines, verbose)
+    end
+    return string.format("Terminal buf #%d [closed] (terminal buffer closed when its process exited)", bufnr)
+  end
+
+  local exited, code = terminal_exit_status(bufnr)
+  local state_tag = exited and (code ~= nil and ("exited " .. tostring(code)) or "exited") or "running"
+  if status_note and status_note ~= "" then
+    state_tag = state_tag .. ", " .. status_note
+  end
+
+  local all = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  return format_lines_tail(bufnr, all, state_tag, max_lines, verbose)
 end
 
 local function has_nvchad_term()
@@ -190,7 +245,11 @@ registry.register("terminal_open", {
     composer_visible = chat_input.is_visible()
   end
 
-  if nvterm and (direction == "float" or (direction == "vertical") or not composer_visible) then
+  -- Only delegate to nvchad.term for interactive shells (no explicit command).
+  -- When `args.command` is provided, always run `:term <cmd>` directly so
+  -- one-shot commands run as real jobs with accurate exit codes in every
+  -- direction (horizontal, vertical, tab, and float).
+  if nvterm and not args.command and (direction == "float" or (direction == "vertical") or not composer_visible) then
     local opts = {
       id = "mcp_term_" .. nvchad_pos(direction),
       pos = nvchad_pos(direction),
@@ -296,7 +355,10 @@ registry.register("terminal_read", {
 }, function(args)
   local bufnr = args.buffer
   if not vim.api.nvim_buf_is_valid(bufnr) then
-    error("Invalid terminal buffer")
+    if closed_terminals[bufnr] then
+      return format_terminal_tail(bufnr, args.lines, args.verbose == true)
+    end
+    error("Terminal buffer #" .. tostring(bufnr) .. " is no longer open (closed when its process exited)")
   end
   if vim.bo[bufnr].buftype ~= "terminal" then
     error("Buffer #" .. tostring(bufnr) .. " is not a terminal buffer")
@@ -342,7 +404,11 @@ registry.register("terminal_wait", {
 }, function(args, resolve)
   local bufnr = args.buffer
   if not vim.api.nvim_buf_is_valid(bufnr) then
-    error("Invalid terminal buffer")
+    if closed_terminals[bufnr] then
+      resolve(format_terminal_tail(bufnr, args.lines, false))
+      return
+    end
+    error("Terminal buffer #" .. tostring(bufnr) .. " is no longer open (closed when its process exited)")
   end
   if vim.bo[bufnr].buftype ~= "terminal" then
     error("Buffer #" .. tostring(bufnr) .. " is not a terminal buffer")
@@ -368,10 +434,6 @@ registry.register("terminal_wait", {
       pcall(timer.stop, timer)
       pcall(timer.close, timer)
       timer = nil
-    end
-    if not vim.api.nvim_buf_is_valid(bufnr) then
-      resolve("Terminal buffer #" .. tostring(bufnr) .. " was closed")
-      return
     end
     resolve(format_terminal_tail(bufnr, args.lines, false, note))
   end
