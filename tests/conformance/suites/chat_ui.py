@@ -397,46 +397,68 @@ def run(client, check):
     check.check("option_get with explicit path returns lua (set via nvim_exec in code win)", "lua" in text_of(opt_ft), text_of(opt_ft))
     check.check("window_close refused to close protected chat window without force", result_of(close_err).get("isError") is True, close_err)
 
-    check.section("7. foldable tool output in transcript (collapsed by default, expand/collapse on demand)")
+    check.section("7. progressive 3-level tool folds & user/agent message folds in transcript")
     fold_res = json.loads(
         lua(
             client,
             """
             local c = require('agent-nvim.chat.sessions').active()
             local ui = require('agent-nvim.chat.ui')
+            ui.append_user_prompt(c, 'user_msg_line_1\\nuser_msg_line_2\\nuser_msg_line_3')
+            ui.stream_text(c, 'agent_message_chunk', 'agent_prose_line_1\\nagent_prose_line_2\\nagent_prose_line_3', 'msg_fold_1')
+            ui.end_stream(c)
             ui.render_tool_call(c, {
               toolCallId = 'fold_test_1',
               status = 'in_progress',
-              title = 'Read File',
-              rawInput = { path = 'src_demo.lua' },
+              title = 'lua_exec',
+              rawInput = { code = 'local a = 1\\nreturn a + 2' },
             })
             ui.render_tool_call(c, {
               toolCallId = 'fold_test_1',
               status = 'completed',
-              title = 'Read File',
+              title = 'lua_exec',
               content = {
                 { type = 'content', content = { type = 'text', text = 'line_one\\nline_two\\nline_three\\nline_four\\nline_five' } },
               },
             })
             local collapsed_text = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
             local entry = c.tool_lines['fold_test_1']
-            local hpos = vim.api.nvim_buf_get_extmark_by_id(c.buf, ui.NS, entry.header_mark, {})
-            ui.toggle_tool_fold(c, hpos[1])
-            local expanded_text = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
-            ui.set_all_tool_folds(c, false)
-            local refolded_text = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
+            local cpos = vim.api.nvim_buf_get_extmark_by_id(c.buf, ui.NS, entry.call_mark, {})
+            -- First za from the call line -> Level 1 (preview)
+            ui.toggle_fold(c, cpos[1])
+            local preview_text = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
+            -- Second za -> Level 2 (full params + full output)
+            ui.toggle_fold(c, cpos[1])
+            local full_text = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
+            -- Third za -> back to Level 0 (collapsed)
+            ui.toggle_fold(c, cpos[1])
+            local recollapsed_text = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
+
+            -- Collapse all (zM) should fold multi-line user & agent messages too
+            ui.set_all_folds(c, false)
+            local all_folded = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
+            -- Expand all (zR) should restore both messages and full tool output
+            ui.set_all_folds(c, true)
+            local all_expanded = table.concat(vim.api.nvim_buf_get_lines(c.buf, 0, -1, false), '\\n')
+
             result = {
               has_badge = collapsed_text:find('%[%+5L, za%]') ~= nil,
               hidden_when_collapsed = collapsed_text:find('line_five', 1, true) == nil,
-              shown_when_expanded = expanded_text:find('line_five', 1, true) ~= nil and expanded_text:find('%[%-5L%]') ~= nil,
-              hidden_after_zM = refolded_text:find('line_five', 1, true) == nil,
+              level1_preview = preview_text:find('%[preview,') ~= nil and preview_text:find('line_one', 1, true) ~= nil and preview_text:find('line_five', 1, true) == nil,
+              level2_full_params_and_output = full_text:find('%[%-full, za%]') ~= nil and full_text:find('▸ params:', 1, true) ~= nil and full_text:find('return a %+ 2') ~= nil and full_text:find('line_five', 1, true) ~= nil,
+              recollapsed = recollapsed_text:find('line_five', 1, true) == nil,
+              messages_folded_on_zM = all_folded:find('user_msg_line_3', 1, true) == nil and all_folded:find('agent_prose_line_3', 1, true) == nil,
+              messages_restored_on_zR = all_expanded:find('user_msg_line_3', 1, true) ~= nil and all_expanded:find('agent_prose_line_3', 1, true) ~= nil and all_expanded:find('line_five', 1, true) ~= nil,
             }
             """,
         )
     )
     check.check("tool result starts collapsed with [+5L, za] badge", fold_res["has_badge"] is True and fold_res["hidden_when_collapsed"] is True, fold_res)
-    check.check("toggle_tool_fold expands full 5-line body in place", fold_res["shown_when_expanded"] is True, fold_res)
-    check.check("set_all_tool_folds(false) collapses back cleanly", fold_res["hidden_after_zM"] is True, fold_res)
+    check.check("za from call line steps to Level 1 preview (2 lines + elision)", fold_res["level1_preview"] is True, fold_res)
+    check.check("second za steps to Level 2 full params + full output", fold_res["level2_full_params_and_output"] is True, fold_res)
+    check.check("third za collapses back to Level 0", fold_res["recollapsed"] is True, fold_res)
+    check.check("zM folds multi-line user and agent messages", fold_res["messages_folded_on_zM"] is True, fold_res)
+    check.check("zR restores user/agent messages and full tool output", fold_res["messages_restored_on_zR"] is True, fold_res)
 
     lua(client, "require('agent-nvim.chat').close()")
 
