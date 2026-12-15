@@ -367,6 +367,7 @@ function M.new(opts)
     spawn_id = "chat-" .. chat_id,
     client_info = { name = "agent-nvim", version = plugin.version },
     system_prompt = sys_prompt,
+    mode = opts.mode or ((plugin.config or {}).acp or {}).mode,
     on_status = function(state, info)
       on_status(chat, state, info)
     end,

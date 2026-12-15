@@ -1,6 +1,7 @@
---- Bottom terminal composer window for ACP chat.
+--- Terminal composer window for ACP chat.
 ---
---- Leverages the existing workspace layout:
+--- In the "split" chat layout the composer opens directly below the transcript
+--- window. In the "main" layout it uses the bottom of the workspace:
 ---   - When NvChad (`nvchad.term`) is available, reuses an open bottom
 ---     horizontal terminal split or opens NvChad's standard bottom terminal
 ---     slot (`pos = "bo sp"`) hosting the chat composer terminal buffer.
@@ -878,9 +879,10 @@ local function attach_virtual_term(buf)
   M.redraw()
 end
 
---- Find an already-visible bottom horizontal terminal window (such as NvChad's
---- horizontal terminal split) in the current tabpage if one is open.
-local function find_existing_bottom_term_win()
+--- Find the composer's own visible window, or (when `reuse_nvterm` is true)
+--- an already-visible bottom horizontal terminal window such as NvChad's
+--- horizontal terminal split in the current tabpage.
+local function find_existing_bottom_term_win(reuse_nvterm)
   if composer.win and vim.api.nvim_win_is_valid(composer.win) then
     return composer.win
   end
@@ -890,6 +892,9 @@ local function find_existing_bottom_term_win()
       composer.win = wid
       return wid
     end
+  end
+  if not reuse_nvterm then
+    return nil
   end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     local cfg = vim.api.nvim_win_get_config(win)
@@ -904,17 +909,28 @@ local function find_existing_bottom_term_win()
   return nil
 end
 
---- Open (or reuse) the bottom terminal composer window.
+--- Open (or reuse) the terminal composer window.
 --- opts.focus (boolean, default true): focus the terminal window in insert mode.
+--- opts.anchor_win (window id, optional): open the composer directly below
+---   this window (the transcript window in the "split" chat layout) instead of
+---   in the bottom terminal slot.
 function M.show(opts)
   opts = opts or {}
   local prev_win = vim.api.nvim_get_current_win()
   local buf = ensure_composer_buffer()
   local cfg = require("agent-nvim").config or {}
   local height = cfg.chat_input_height or 6
+  local anchor = opts.anchor_win
+  if anchor and not vim.api.nvim_win_is_valid(anchor) then
+    anchor = nil
+  end
 
-  local win = find_existing_bottom_term_win()
-  if win and vim.api.nvim_win_is_valid(win) then
+  local win = find_existing_bottom_term_win(anchor == nil)
+  if not win and anchor then
+    composer.win = vim.api.nvim_open_win(buf, false, { split = "below", win = anchor, height = height })
+    configure_composer_win(composer.win)
+    attach_virtual_term(buf)
+  elseif win and vim.api.nvim_win_is_valid(win) then
     if vim.api.nvim_win_get_buf(win) ~= buf then
       vim.api.nvim_win_set_buf(win, buf)
     end
@@ -925,12 +941,28 @@ function M.show(opts)
     local nvterm = has_nvchad_term()
     if nvterm and type(nvterm.display) == "function" then
       local ratio = math.max(0.12, math.min(0.4, height / math.max(24, vim.o.lines)))
-      nvterm.display({
+      -- nvchad.term.display runs `startinsert` right after splitting, while the
+      -- split still shows the read-only chat transcript. Neovim >= 0.13 raises
+      -- E21 ('modifiable' is off) for that. We call startinsert ourselves once
+      -- the composer buffer is in place, so disable NvChad's copy for this call.
+      local okcfg, nvconfig = pcall(require, "nvconfig")
+      local term_cfg = okcfg and nvconfig.term or nil
+      local prev_startinsert = term_cfg and term_cfg.startinsert
+      if term_cfg then
+        term_cfg.startinsert = false
+      end
+      local ok_display, display_err = pcall(nvterm.display, {
         id = "acp_chat_input",
         pos = "bo sp",
         size = ratio,
         buf = buf,
       })
+      if term_cfg then
+        term_cfg.startinsert = prev_startinsert
+      end
+      if not ok_display then
+        error(display_err, 0)
+      end
       composer.win = vim.api.nvim_get_current_win()
       configure_composer_win(composer.win)
       attach_virtual_term(buf)

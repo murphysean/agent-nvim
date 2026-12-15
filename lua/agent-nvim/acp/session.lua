@@ -25,6 +25,8 @@ Session.__index = Session
 ---   plugin_dir    string                    — path to plugin root (for bin/...)
 ---   client_info   { name, version }         — sent in initialize.clientInfo
 ---   system_prompt { mode, key?, text }      — optional system prompt guidance
+---   mode          string                    — optional ACP session mode to select
+---                                             after session/new (e.g. a Kiro agent)
 ---   on_update     fn(update_obj)            — session/update notification stream
 ---   on_status     fn(state, info)           — connecting | ready | error | exited
 ---   on_permission fn(params, respond)       — session/request_permission handler
@@ -358,17 +360,69 @@ function Session:create(cb)
       end
     end
 
-    if not sent_in_new and type(sp) == "table" and type(sp.text) == "string" and sp.text ~= "" then
-      self:set_system_prompt(sp, function(sp_err)
-        if sp_err and self._opts.on_status then
-          pcall(self._opts.on_status, "warning", "system prompt update failed: " .. tostring(sp_err.message or sp_err))
-        end
-        finalize()
-      end)
-      return
+    local function apply_system_prompt()
+      if not sent_in_new and type(sp) == "table" and type(sp.text) == "string" and sp.text ~= "" then
+        self:set_system_prompt(sp, function(sp_err)
+          if sp_err and self._opts.on_status then
+            pcall(
+              self._opts.on_status,
+              "warning",
+              "system prompt update failed: " .. tostring(sp_err.message or sp_err)
+            )
+          end
+          finalize()
+        end)
+        return
+      end
+      finalize()
     end
 
-    finalize()
+    self:_apply_mode(result and result.modes, apply_system_prompt)
+  end)
+end
+
+--- Select the configured ACP session mode (opts.mode) if the agent offers it.
+--- Agents such as Kiro expose custom agent profiles as modes, which is how a
+--- profile's prompt and tool restrictions get applied over ACP. A missing or
+--- rejected mode is reported as a warning and the session continues in the
+--- agent's default mode. Calls done() when finished.
+function Session:_apply_mode(modes, done)
+  local want = self._opts.mode
+  if type(want) ~= "string" or want == "" then
+    return done()
+  end
+  local function warn(msg)
+    if self._opts.on_status then
+      pcall(self._opts.on_status, "warning", msg)
+    end
+  end
+  local available = type(modes) == "table" and modes.availableModes or nil
+  if type(available) ~= "table" then
+    warn(string.format("agent does not advertise session modes; acp.mode = %q ignored", want))
+    return done()
+  end
+  if modes.currentModeId == want then
+    return done()
+  end
+  local found = false
+  local ids = {}
+  for _, m in ipairs(available) do
+    if type(m) == "table" and m.id then
+      table.insert(ids, m.id)
+      if m.id == want then
+        found = true
+      end
+    end
+  end
+  if not found then
+    warn(string.format("acp.mode %q not offered by agent (available: %s)", want, table.concat(ids, ", ")))
+    return done()
+  end
+  self._conn:request("session/set_mode", { sessionId = self._session_id, modeId = want }, function(_, err)
+    if err then
+      warn(string.format("session/set_mode %q failed: %s", want, tostring(err.data or err.message or err)))
+    end
+    done()
   end)
 end
 

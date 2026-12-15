@@ -60,8 +60,11 @@ def run(client, check):
         fh.write("\n".join(lines) + "\n")
 
     lua(client, "vim.cmd('edit ' .. vim.fn.fnameescape(vim.fn.getcwd() .. '/src_demo.lua'))")
+    # Section 5's wrap checks assume an 80-column composer grid. In the split
+    # layout the composer is as wide as the chat column, so pin that to 80.
+    lua(client, "vim.o.columns = 180; require('agent-nvim').config.chat.split = { position = 'right', size = 80 }")
 
-    check.section("1. dual-window workspace layout (listed read-only transcript + bottom terminal composer)")
+    check.section("1. split layout (transcript split off the code window, composer below it, own chat tabs)")
     layout = json.loads(
         lua(
             client,
@@ -76,7 +79,19 @@ def run(client, check):
             local main_win = vim.fn.bufwinid(c.buf)
             local term_win = input.window()
             local term_buf = input.buffer()
+            local code_buf = vim.fn.bufnr(vim.fn.getcwd() .. '/src_demo.lua')
+            local code_win = vim.fn.bufwinid(code_buf)
+            local chat_pos = main_win ~= -1 and vim.fn.win_screenpos(main_win) or { 0, 0 }
+            local term_pos = term_win and vim.fn.win_screenpos(term_win) or { 0, 0 }
+            local code_pos = code_win ~= -1 and vim.fn.win_screenpos(code_win) or { 0, 0 }
+            local wb = main_win ~= -1
+              and vim.api.nvim_eval_statusline(vim.wo[main_win].winbar, { winid = main_win, use_winbar = true }).str
+              or ''
             result = {
+              code_win_kept = code_win ~= -1 and code_win ~= main_win,
+              chat_right_of_code = chat_pos[2] > code_pos[2],
+              term_below_chat = term_pos[2] == chat_pos[2] and term_pos[1] > chat_pos[1],
+              winbar = wb,
               chat_buf = c.buf,
               chat_name = vim.api.nvim_buf_get_name(c.buf),
               chat_listed = vim.bo[c.buf].buflisted,
@@ -93,7 +108,10 @@ def run(client, check):
             % json.dumps(FAKE_AGENT),
         )
     )
-    check.check("transcript buffer is buflisted (shows in tabufline/:ls)", layout["chat_listed"] is True, layout)
+    check.check("transcript buffer is unlisted (kept out of tabufline/:ls)", layout["chat_listed"] is False, layout)
+    check.check("code window stays open beside the transcript split", layout["code_win_kept"] and layout["chat_right_of_code"], layout)
+    check.check("composer sits below the transcript in the same column", layout["term_below_chat"], layout)
+    check.check("transcript winbar shows a tab for the chat and a + tab", "chat 1" in layout["winbar"] and " + " in layout["winbar"], layout)
     check.check("transcript buffer is read-only (modifiable=false)", layout["chat_modifiable"] is False, layout)
     check.check("transcript and composer live in two distinct windows", layout["main_win_valid"] and layout["term_win_valid"] and layout["distinct_wins"], layout)
     check.check("composer buffer is a genuine Neovim terminal buffer", layout["term_buftype"] == "terminal", layout)
@@ -185,9 +203,9 @@ def run(client, check):
         lua(
             client,
             """
-            -- Switch main window back to chat buffer and test gd on M.compute_magic_value
+            -- Go back to the chat transcript split and test gd on M.compute_magic_value
             local c = require('agent-nvim.chat.sessions').active()
-            vim.api.nvim_set_current_buf(c.buf)
+            vim.api.nvim_set_current_win(require('agent-nvim.chat.sessions').window())
             local lines = vim.api.nvim_buf_get_lines(c.buf, 0, -1, false)
             local target_row, target_col = 1, 0
             for idx, l in ipairs(lines) do
@@ -211,7 +229,7 @@ def run(client, check):
     )
     check.check("gd jumps to function M.compute_magic_value definition at line 15", jump_sym["file"].endswith("src_demo.lua") and jump_sym["line"] == 15, jump_sym)
 
-    check.section("4. toggle hides composer & restores code buffer without killing listed chat tab")
+    check.section("4. toggle hides the chat split & restores code focus without killing the chat")
     toggle_info = json.loads(
         lua(
             client,
@@ -225,7 +243,8 @@ def run(client, check):
             chat.toggle()
             local closed_vis = input.is_visible()
             local restored_file = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
-            local still_listed = vim.api.nvim_buf_is_valid(c.buf) and vim.bo[c.buf].buflisted
+            local still_valid = vim.api.nvim_buf_is_valid(c.buf)
+            local split_closed = vim.fn.bufwinid(c.buf) == -1
             -- Toggle back open
             chat.toggle()
             local reopened_vis = input.is_visible()
@@ -233,15 +252,17 @@ def run(client, check):
               open_vis = open_vis,
               closed_vis = closed_vis,
               restored_file = restored_file,
-              still_listed = still_listed,
+              still_valid = still_valid,
+              split_closed = split_closed,
               reopened_vis = reopened_vis,
             }
             """,
         )
     )
     check.check("toggle closes bottom composer window", toggle_info["open_vis"] is True and toggle_info["closed_vis"] is False, toggle_info)
-    check.check("toggle restores previous code buffer in main window", toggle_info["restored_file"].endswith("src_demo.lua"), toggle_info)
-    check.check("chat transcript stays valid and listed while hidden", toggle_info["still_listed"] is True, toggle_info)
+    check.check("toggle closes the transcript split", toggle_info["split_closed"] is True, toggle_info)
+    check.check("toggle returns focus to the code buffer", toggle_info["restored_file"].endswith("src_demo.lua"), toggle_info)
+    check.check("chat transcript stays valid while hidden", toggle_info["still_valid"] is True, toggle_info)
     check.check("second toggle re-opens chat workspace", toggle_info["reopened_vis"] is True, toggle_info)
 
     check.section("5. regression: wrapped multi-row & multi-line drafts never duplicate lines in composer")
@@ -459,6 +480,73 @@ def run(client, check):
     check.check("third za collapses back to Level 0", fold_res["recollapsed"] is True, fold_res)
     check.check("zM folds multi-line user and agent messages", fold_res["messages_folded_on_zM"] is True, fold_res)
     check.check("zR restores user/agent messages and full tool output", fold_res["messages_restored_on_zR"] is True, fold_res)
+
+    check.section("8. chat tabs: a second chat shares the split and the winbar switches between them")
+    tabs = json.loads(
+        lua(
+            client,
+            """
+            local chat = require('agent-nvim.chat')
+            local sessions = require('agent-nvim.chat.sessions')
+            local first = sessions.active()
+            local c2 = chat.new({
+              spawn = { command = 'python3', args = { '-u', %s } },
+              include_bridge = false,
+              show = true,
+            })
+            local chat_wins = 0
+            for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+              if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == 'acpchat' then
+                chat_wins = chat_wins + 1
+              end
+            end
+            local win = sessions.window()
+            local wb = vim.api.nvim_eval_statusline(vim.wo[win].winbar, { winid = win, use_winbar = true }).str
+            local shows_second = vim.api.nvim_win_get_buf(win) == c2.buf
+            _G.AgentNvimChatTabClick(tonumber(first.id), 1, 'l', '')
+            vim.wait(500, function() return vim.api.nvim_win_get_buf(win) == first.buf end)
+            local shows_first = vim.api.nvim_win_get_buf(win) == first.buf
+            chat.switch(c2.id)
+            chat.close()
+            result = {
+              chat_wins = chat_wins,
+              winbar = wb,
+              shows_second = shows_second,
+              shows_first = shows_first,
+            }
+            """
+            % json.dumps(FAKE_AGENT),
+        )
+    )
+    check.check("second chat reuses the one transcript split", tabs["chat_wins"] == 1 and tabs["shows_second"] is True, tabs)
+    check.check("winbar lists both chat tabs", "chat 1" in tabs["winbar"] and "chat 2" in tabs["winbar"], tabs)
+    check.check("clicking a chat tab switches the split to that chat", tabs["shows_first"] is True, tabs)
+
+    check.section("9. layout = 'main' keeps the listed transcript in the main window")
+    main_layout = json.loads(
+        lua(
+            client,
+            """
+            local plugin = require('agent-nvim')
+            local chat = require('agent-nvim.chat')
+            chat.toggle()
+            plugin.config.chat.layout = 'main'
+            local c = chat.new({
+              spawn = { command = 'python3', args = { '-u', %s } },
+              include_bridge = false,
+              show = true,
+            })
+            local win = vim.fn.bufwinid(c.buf)
+            local code_win = vim.fn.bufwinid(vim.fn.bufnr(vim.fn.getcwd() .. '/src_demo.lua'))
+            result = { listed = vim.bo[c.buf].buflisted, replaced_code = win ~= -1 and code_win == -1 }
+            chat.close()
+            plugin.config.chat.layout = 'split'
+            """
+            % json.dumps(FAKE_AGENT),
+        )
+    )
+    check.check("main layout lists the transcript buffer", main_layout["listed"] is True, main_layout)
+    check.check("main layout shows the transcript in the main window", main_layout["replaced_code"] is True, main_layout)
 
     lua(client, "require('agent-nvim.chat').close()")
 

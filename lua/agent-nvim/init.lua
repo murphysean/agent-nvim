@@ -38,6 +38,10 @@ M.config = {
     command = "goose",
     args = { "acp", "--no-builtins" },
     env = {},
+    -- Optional ACP session mode selected right after session/new. Kiro CLI
+    -- exposes agent profiles (~/.kiro/agents/*.json) as modes, so this is how
+    -- a Kiro profile's prompt and tool list get applied, e.g. mode = "nvim".
+    mode = nil,
     -- System prompt guidance injected into ACP chat sessions:
     --   mode  = "append" (layer on top of agent's default prompt) | "set" (replace) | "off"
     --   extra = optional string or function() returning additional instructions
@@ -85,6 +89,24 @@ M.config = {
   },
   -- Chat display options.
   chat = {
+    -- Where chat transcripts are shown:
+    --   "split" = a window split off the code window, holding a tab for each
+    --             chat in its winbar, with the prompt composer at the bottom
+    --             of the same column.
+    --   "main"  = in the main code window as a regular buffer, with the
+    --             composer in the bottom terminal slot (the previous layout).
+    layout = "split",
+    -- Split placement for layout = "split". position: "right" | "left" |
+    -- "below" | "above". size: fraction of the code window (< 1) or a fixed
+    -- column/row count (>= 1).
+    split = { position = "right", size = 0.4 },
+    -- List transcript buffers in `:ls` and NvChad's tabufline, alongside your
+    -- code buffers. nil = only for layout = "main"; set true to combine the
+    -- chat tabs with the buffer tabs in the split layout too.
+    listed = nil,
+    -- Toggle the chat from normal or terminal mode (including the composer),
+    -- like NvChad's <A-h>/<A-v> terminals. Set false to disable.
+    toggle_key = "<A-a>",
     -- Render agent reasoning (agent_thought_chunk) in the chat buffer.
     show_thinking = false,
     -- Apply treesitter markdown highlighting (headings, code, bold, links) to
@@ -347,6 +369,14 @@ function M.setup(opts)
   vim.keymap.set("n", "<leader>at", function()
     require("agent-nvim.chat").toggle()
   end, { desc = "Toggle acp-chat" })
+  -- Normal + terminal mode toggle (like NvChad's <A-h>/<A-v> terminals), so it
+  -- also works from inside the chat composer and other terminals.
+  local toggle_key = (M.config.chat or {}).toggle_key
+  if type(toggle_key) == "string" and toggle_key ~= "" then
+    vim.keymap.set({ "n", "t" }, toggle_key, function()
+      require("agent-nvim.chat").toggle()
+    end, { desc = "Toggle acp-chat" })
+  end
 
   -- Spawn `goose acp` and run a single end-to-end turn:
   -- initialize -> session/new -> session/prompt -> dump streamed updates.

@@ -1,12 +1,20 @@
 --- Chat UI: workspace-native browser-style layout.
 ---
----   1. A listed, read-only (`modifiable = false`) transcript buffer displayed
----      in the main workspace buffer area (appears as a normal buffer tab in
----      NvChad's `tabufline` / `:ls`), selectable for visual yanks and equipped
----      with `gf`/`gF`/`<CR>` (goto file:line) and `gd` (goto symbol/function).
----   2. A paired bottom terminal composer window (`agent-nvim.chat.input`),
----      reusing NvChad's bottom terminal slot when available, where you type
----      prompts, queue follow-ups while the LLM streams, or steer mid-turn.
+--- Two layouts (`chat.layout`):
+---   "split" (default)
+---     1. A read-only (`modifiable = false`) transcript window split off the
+---        code window. Its winbar holds one clickable tab per chat plus a `+`
+---        tab for a new chat. Transcript buffers stay out of `:ls` and NvChad's
+---        `tabufline` unless `chat.listed = true`.
+---     2. The terminal composer (`agent-nvim.chat.input`) at the bottom of the
+---        same column.
+---   "main"
+---     1. A listed transcript buffer shown in the main code window (a normal
+---        buffer tab in NvChad's `tabufline` / `:ls`).
+---     2. The composer in the bottom terminal slot, reusing NvChad's when
+---        available.
+--- In both, the transcript is selectable for visual yanks and has
+--- `gf`/`gF`/`<CR>` (goto file:line) and `gd` (goto symbol/function).
 
 local sessions = require("agent-nvim.chat.sessions")
 local markdown = require("agent-nvim.chat.markdown")
@@ -33,6 +41,9 @@ local CHAT_HL = {
   AgentNvimToolResult = { link = "Comment" },
   AgentNvimToolError = { link = "DiagnosticError" },
   AgentNvimSeparator = { link = "NonText" },
+  AgentNvimChatTab = { link = "TabLine" },
+  AgentNvimChatTabSel = { link = "TabLineSel" },
+  AgentNvimChatTabFill = { link = "TabLineFill" },
 }
 
 local HL_NS = vim.api.nvim_create_namespace("acp_chat_hl")
@@ -92,6 +103,23 @@ function M.opts(chat)
     return vim.tbl_extend("force", cfg, chat.opts)
   end
   return cfg
+end
+
+local SPLIT_POSITIONS = { right = true, left = true, below = true, above = true }
+
+--- Active chat layout: "split" (default) or "main".
+function M.layout()
+  local cfg = require("agent-nvim").config.chat or {}
+  return cfg.layout == "main" and "main" or "split"
+end
+
+--- Whether transcript buffers are listed (`:ls`, NvChad tabufline).
+function M.listed()
+  local cfg = require("agent-nvim").config.chat or {}
+  if cfg.listed == nil then
+    return M.layout() == "main"
+  end
+  return cfg.listed == true
 end
 
 --- Record a block boundary. Blocks shift as lines are inserted above them,
@@ -212,14 +240,16 @@ end
 
 function M.create_buffer(chat_id)
   setup_highlights()
-  -- Listed scratch buffer so it appears as a selectable tab in NvChad's
-  -- tabufline / `:ls` right inside the main editor workspace.
-  local buf = vim.api.nvim_create_buf(true, true)
+  -- Listed only when the layout or `chat.listed` asks for it, so in the split
+  -- layout chats stay out of NvChad's tabufline / `:ls` and get their own
+  -- tabs in the chat window's winbar instead.
+  local listed = M.listed()
+  local buf = vim.api.nvim_create_buf(listed, true)
   vim.api.nvim_buf_set_name(buf, string.format("acp-chat://ai-chat-%s.md", chat_id))
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = true
+  vim.bo[buf].buflisted = listed
   vim.bo[buf].filetype = "acpchat"
   vim.bo[buf].path = ".,,**"
   vim.b[buf].acp_chat_id = tostring(chat_id)
@@ -232,7 +262,7 @@ function M.create_buffer(chat_id)
   })
   vim.bo[buf].modifiable = false
 
-  if type(vim.t.bufs) == "table" and not vim.tbl_contains(vim.t.bufs, buf) then
+  if listed and type(vim.t.bufs) == "table" and not vim.tbl_contains(vim.t.bufs, buf) then
     local tbufs = vim.t.bufs
     table.insert(tbufs, buf)
     vim.t.bufs = tbufs
@@ -1842,25 +1872,57 @@ function M.append_status(chat, text)
   end
 end
 
-local function chat_winbar()
-  local list = sessions.list()
-  local active = sessions.active()
-  local parts = { "%#WinBar# acp-chat " }
-  for _, c in ipairs(list) do
-    if not c then
-      -- skip stale entry
-    elseif active and c.id == active.id then
-      table.insert(parts, "%#WinBarNC#[%*%#WinBar#" .. c.id .. "*%#WinBarNC#]%* ")
+--- Click handler for the chat tabs in the transcript winbar. Statusline click
+--- items (`%N@...@`) can only call a global function. minwid is the chat id,
+--- or 0 for the `+` (new chat) tab.
+function _G.AgentNvimChatTabClick(minwid, _, button)
+  if button ~= "l" then
+    return
+  end
+  vim.schedule(function()
+    local chat = require("agent-nvim.chat")
+    if minwid == 0 then
+      chat.new()
     else
-      table.insert(parts, "%#WinBarNC#[" .. c.id .. "]%* ")
+      chat.switch(tostring(minwid))
+    end
+  end)
+end
+
+local WINBAR_HINTS = "CR/gf:file  gd:symbol  za/zR/zM:fold  i:input  q:hide"
+
+--- Build the transcript winbar: one clickable tab per chat (the active one
+--- highlighted), a `+` tab that starts a new chat, and key hints on the right
+--- when the window is wide enough to fit them.
+local function chat_winbar(win)
+  local active = sessions.active()
+  local parts = {}
+  local width = 0
+  for _, c in ipairs(sessions.list()) do
+    if c then
+      local label = " chat " .. c.id .. " "
+      local hl = (active and c.id == active.id) and "AgentNvimChatTabSel" or "AgentNvimChatTab"
+      local n = tonumber(c.id)
+      if n then
+        table.insert(parts, string.format("%%%d@v:lua.AgentNvimChatTabClick@%%#%s#%s%%X", n, hl, label))
+      else
+        table.insert(parts, string.format("%%#%s#%s", hl, label))
+      end
+      width = width + vim.fn.strdisplaywidth(label)
     end
   end
-  table.insert(parts, "%#Comment# · CR/gf:file  gd:symbol  za/zR/zM:fold  i:input  q:hide%*")
+  table.insert(parts, "%0@v:lua.AgentNvimChatTabClick@%#AgentNvimChatTab# + %X")
+  width = width + 3
+  table.insert(parts, "%#AgentNvimChatTabFill#")
+  local avail = (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_width(win) or vim.o.columns
+  if avail - width >= #WINBAR_HINTS + 2 then
+    table.insert(parts, "%=%#Comment#" .. WINBAR_HINTS .. " %*")
+  end
   return table.concat(parts, "")
 end
 
 --- Apply or clear chat-specific window options (`winbar`, `conceallevel`) on a
---- main window depending on whether it currently displays an `acpchat` buffer.
+--- window depending on whether it currently displays an `acpchat` buffer.
 function M.sync_window_chrome(win)
   if not win or not vim.api.nvim_win_is_valid(win) then
     return
@@ -1869,22 +1931,143 @@ function M.sync_window_chrome(win)
   if vim.bo[buf].filetype == "acpchat" then
     local chat = sessions.get(vim.b[buf].acp_chat_id) or sessions.active()
     util.set_window_role(win, "chat")
-    pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(), { win = win })
+    pcall(vim.api.nvim_set_option_value, "winbar", chat_winbar(win), { win = win })
+    pcall(vim.api.nvim_win_set_var, win, "agent_nvim_chat_winbar", true)
     M._apply_conceal(win, chat)
   else
     if util.window_role(win) == "chat" then
       util.set_window_role(win, nil)
     end
-    local cur_wb = vim.wo[win].winbar or ""
-    if cur_wb:find("acp%-chat") then
+    local ok, ours = pcall(vim.api.nvim_win_get_var, win, "agent_nvim_chat_winbar")
+    if ok and ours then
       pcall(vim.api.nvim_set_option_value, "winbar", "", { win = win })
       pcall(vim.api.nvim_set_option_value, "conceallevel", 0, { win = win })
+      pcall(vim.api.nvim_win_del_var, win, "agent_nvim_chat_winbar")
     end
   end
 end
 
---- Display the active chat's read-only transcript buffer in the main workspace
---- buffer area and open/focus the bottom terminal composer window.
+local function is_floating(win)
+  local cfg = vim.api.nvim_win_get_config(win)
+  return cfg.relative ~= nil and cfg.relative ~= ""
+end
+
+--- The window in the current tabpage that shows a chat transcript, preferring
+--- the one the chat UI last used. nil when there is none.
+local function find_chat_window()
+  local tab = vim.api.nvim_get_current_tabpage()
+  local known = sessions.window()
+  if
+    known
+    and vim.api.nvim_win_get_tabpage(known) == tab
+    and vim.bo[vim.api.nvim_win_get_buf(known)].filetype == "acpchat"
+  then
+    return known
+  end
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+    if not is_floating(w) and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "acpchat" then
+      return w
+    end
+  end
+  return nil
+end
+
+--- Split settings for the "split" layout, validated.
+local function split_settings()
+  local cfg = (require("agent-nvim").config.chat or {}).split or {}
+  local position = SPLIT_POSITIONS[cfg.position] and cfg.position or "right"
+  local size = tonumber(cfg.size) or 0.4
+  if size <= 0 then
+    size = 0.4
+  end
+  return position, size, (position == "right" or position == "left")
+end
+
+--- Open the transcript window by splitting the code window.
+local function open_split_window(buf)
+  local position, size, vertical = split_settings()
+  local anchor = util.find_code_window()
+  if not anchor then
+    local cur = vim.api.nvim_get_current_win()
+    if not util.is_protected_window(cur) and not is_floating(cur) then
+      anchor = cur
+    end
+  end
+  if not anchor then
+    -- Fall back to the largest ordinary window in this tabpage.
+    local best = 0
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if not is_floating(w) and not util.is_protected_window(w) then
+        local area = vim.api.nvim_win_get_width(w) * vim.api.nvim_win_get_height(w)
+        if area > best then
+          anchor, best = w, area
+        end
+      end
+    end
+  end
+  anchor = anchor or vim.api.nvim_get_current_win()
+
+  local total = vertical and vim.api.nvim_win_get_width(anchor) or vim.api.nvim_win_get_height(anchor)
+  local n = size < 1 and math.floor(total * size) or math.floor(size)
+  local min, keep = vertical and 30 or 8, vertical and 20 or 5
+  n = math.max(1, math.min(math.max(n, min), total - keep))
+
+  local win_opts = { split = position, win = anchor }
+  if vertical then
+    win_opts.width = n
+  else
+    win_opts.height = n
+  end
+  return vim.api.nvim_open_win(buf, false, win_opts)
+end
+
+--- Window options for the transcript window in the "split" layout.
+local function configure_split_window(win)
+  local _, _, vertical = split_settings()
+  local set = function(name, value)
+    pcall(vim.api.nvim_set_option_value, name, value, { win = win })
+  end
+  set("winfixwidth", vertical)
+  set("winfixheight", not vertical)
+  set("number", false)
+  set("relativenumber", false)
+  set("signcolumn", "no")
+end
+
+local split_augroup = nil
+
+--- In the "split" layout, closing the transcript window (e.g. `:q`) also
+--- closes its composer so no orphaned input window is left in the column.
+local function ensure_split_autocmds()
+  if split_augroup then
+    return
+  end
+  split_augroup = vim.api.nvim_create_augroup("agent_nvim_chat_split", { clear = true })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = split_augroup,
+    callback = function(args)
+      local closed = tonumber(args.match)
+      if not closed or closed ~= sessions.state().win or M.layout() ~= "split" then
+        return
+      end
+      vim.schedule(function()
+        if sessions.window() then
+          return
+        end
+        sessions.set_window(nil)
+        local input = require("agent-nvim.chat.input")
+        if input.is_visible() then
+          input.hide()
+        end
+      end)
+    end,
+  })
+end
+
+--- Display the active chat's read-only transcript and open/focus the
+--- terminal composer. In the "split" layout the transcript gets its own window
+--- split off the code window, with the composer below it; in the "main" layout
+--- it replaces the buffer in the main code window.
 function M.show(opts)
   opts = opts or {}
   local active = sessions.active()
@@ -1892,15 +2075,29 @@ function M.show(opts)
     return
   end
   sessions.clear_window()
+  local split = M.layout() == "split"
 
-  -- 1. Place the read-only transcript buffer in the main editor window.
-  local existing_win = vim.fn.bufwinid(active.buf)
   local main_win
-  if existing_win ~= -1 and vim.api.nvim_win_is_valid(existing_win) then
-    main_win = existing_win
+  if split then
+    ensure_split_autocmds()
+    main_win = find_chat_window()
+    if main_win then
+      if vim.api.nvim_win_get_buf(main_win) ~= active.buf then
+        vim.api.nvim_win_set_buf(main_win, active.buf)
+      end
+    else
+      main_win = open_split_window(active.buf)
+    end
+    configure_split_window(main_win)
   else
-    main_win = util.ensure_code_window(active.buf, { focus = false, allow_chat_window = true })
-    vim.api.nvim_win_set_buf(main_win, active.buf)
+    -- 1. Place the read-only transcript buffer in the main editor window.
+    local existing_win = vim.fn.bufwinid(active.buf)
+    if existing_win ~= -1 and vim.api.nvim_win_is_valid(existing_win) then
+      main_win = existing_win
+    else
+      main_win = util.ensure_code_window(active.buf, { focus = false, allow_chat_window = true })
+      vim.api.nvim_win_set_buf(main_win, active.buf)
+    end
   end
   util.set_window_role(main_win, "chat")
   sessions.set_window(main_win)
@@ -1910,18 +2107,60 @@ function M.show(opts)
   local total = math.max(1, vim.api.nvim_buf_line_count(active.buf))
   pcall(vim.api.nvim_win_set_cursor, main_win, { total, 0 })
 
-  -- 2. Open (or reuse NvChad's) bottom terminal window for prompt input.
+  -- 2. Open the composer: below the transcript in the split layout, otherwise
+  -- in (or reusing NvChad's) bottom terminal slot.
   local input = require("agent-nvim.chat.input")
-  input.show({ focus = opts.focus_input ~= false })
+  input.show({ focus = opts.focus_input ~= false, anchor_win = split and main_win or nil })
 end
 
---- Hide the bottom terminal composer window and restore the previous code buffer
---- in the main window (keeping the listed chat buffer & ACP session alive).
+--- Hide the chat UI, keeping the chat buffers and ACP sessions alive. The
+--- "split" layout closes the transcript and composer windows; the "main"
+--- layout closes the composer and restores the previous code buffer in the
+--- main window.
 function M.hide()
   local input = require("agent-nvim.chat.input")
   input.hide()
 
   local win = sessions.window()
+  if M.layout() == "split" then
+    win = win or find_chat_window()
+    sessions.set_window(nil)
+    if win and vim.api.nvim_win_is_valid(win) then
+      local others = 0
+      for _, w in ipairs(vim.api.nvim_tabpage_list_wins(vim.api.nvim_win_get_tabpage(win))) do
+        if w ~= win and not is_floating(w) then
+          others = others + 1
+        end
+      end
+      if others > 0 then
+        pcall(vim.api.nvim_win_close, win, true)
+      else
+        -- Last window in the tabpage: show a code buffer in it instead.
+        local fallback = util.code_buf()
+        if fallback and vim.api.nvim_buf_is_valid(fallback) and util.is_code_buf(fallback) then
+          vim.api.nvim_win_set_buf(win, fallback)
+          M.sync_window_chrome(win)
+        end
+      end
+    end
+    -- A transcript can also sit in an ordinary window (e.g. picked from the
+    -- buffer list with `chat.listed = true`); put a code buffer back there too.
+    local fallback = util.code_buf()
+    if fallback and vim.api.nvim_buf_is_valid(fallback) and util.is_code_buf(fallback) then
+      for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if not is_floating(w) and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == "acpchat" then
+          vim.api.nvim_win_set_buf(w, fallback)
+          M.sync_window_chrome(w)
+        end
+      end
+    end
+    local code_win = util.find_code_window()
+    if code_win then
+      vim.api.nvim_set_current_win(code_win)
+    end
+    return
+  end
+
   if win and vim.api.nvim_win_is_valid(win) then
     local cur_buf = vim.api.nvim_win_get_buf(win)
     if vim.bo[cur_buf].filetype == "acpchat" then

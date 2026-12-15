@@ -87,6 +87,7 @@ local function via_acp(system_prompt, user_text, callback)
     spawn_id = "assist-oneshot",
     client_info = { name = "agent-nvim", version = plugin.version },
     system_prompt = { mode = "set", text = system_prompt },
+    mode = cfg.acp.mode,
     on_update = function(params)
       local update = params and params.update or {}
       if update.sessionUpdate == "agent_message_chunk" then

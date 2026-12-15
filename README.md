@@ -172,14 +172,16 @@ These are claimed dynamically per-buffer and released when the client disconnect
 
 The plugin includes a built-in chat UI powered by the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP). It spawns an agent (default: `goose acp --no-builtins`) and gives it access back to your Neovim instance via the MCP HTTP server. `--no-builtins` is forced on every goose spawn the plugin makes, so the agent's only tool surface is the nvim tools exposed through the MCP bridge — goose's built-in developer/shell/editor extensions are not loaded. (Requires goose with the `--no-builtins` flag, e.g. goose 1.63.0+. If you want specific builtins alongside the nvim tools, pass them explicitly, e.g. `args = { "acp", "--with-builtin", "developer" }` — `--no-builtins` is added for you and composes with `--with-builtin`.)
 
-Open with `:AcpChat` or `<leader>aa`. Toggle with `<leader>at`.
+Open with `:AcpChat` or `<leader>aa`. Toggle with `<A-a>` (normal or terminal mode, so it works from the composer; set `chat.toggle_key`) or `<leader>at`.
 
 ### Chat Architecture & Keybindings
 
-Opening `:AcpChat` (`<leader>aa`) leverages your existing workspace rather than trapping input and output in one shared buffer:
+Opening `:AcpChat` (`<leader>aa`) splits the code window and gives the chat its own column (`chat.layout = "split"`, the default):
 
-1. **Read-Only Listed Transcript Buffer (`ai-chat-1.md`)**: Placed in your main editor buffer area (appearing as a selectable tab in NvChad's `tabufline` / `:ls`). `modifiable = false` prevents accidental edits or undo corruption while streaming, while allowing normal visual selection/yanking and file/symbol jumps.
-2. **Bottom Terminal Input Composer**: Reuses or opens NvChad's bottom terminal slot (`nvchad.term` `"bo sp"`, falling back to a `botright` terminal split outside NvChad). Because input runs in a dedicated terminal buffer, you can type your next prompt while the LLM is actively responding, queue multiple follow-ups, or steer the agent mid-turn.
+1. **Read-Only Transcript Window (`ai-chat-1.md`)**: Split off the code window (to the right by default; see `chat.split`). Its winbar holds a tab for each chat plus a `+` tab; click a tab to switch chats, or `+` to start one. Transcript buffers stay out of `:ls` and NvChad's `tabufline`, so your code tabs and chat tabs are separate. Set `chat.listed = true` to combine them. `modifiable = false` prevents accidental edits or undo corruption while streaming, while allowing normal visual selection/yanking and file/symbol jumps. Jumps (`<CR>`, `gf`, `gd`) open the file in the code window and leave the chat in place.
+2. **Terminal Input Composer**: At the bottom of the chat column. Because input runs in a dedicated terminal buffer, you can type your next prompt while the LLM is actively responding, queue multiple follow-ups, or steer the agent mid-turn.
+
+`chat.layout = "main"` restores the previous layout: the transcript is a listed buffer in the main code window (a normal tab in `tabufline`), and the composer reuses NvChad's bottom terminal slot (`nvchad.term` `"bo sp"`, falling back to a `botright` split).
 
 #### Transcript Buffer Keybindings (`n` mode)
 
@@ -190,9 +192,9 @@ Opening `:AcpChat` (`<leader>aa`) leverages your existing workspace rather than 
 | `gd` | Jump to function/method/type definition under cursor (via LSP `workspace/symbol` + workspace definition fallback) |
 | `za` / `zo` / `zc` | Toggle / open / close the full tool output (or diff) for the tool result under cursor |
 | `zR` / `zM` | Expand / collapse all tool outputs in the transcript |
-| `i` / `a` | Focus the bottom terminal prompt composer in Terminal mode |
+| `i` / `a` | Focus the terminal prompt composer in Terminal mode |
 | `]b` / `[b` | Jump to next / previous block (message, tool card, status) |
-| `q` | Hide the chat composer and restore your code buffer (session & listed chat tab stay alive) |
+| `q` | Hide the chat (closes the chat column; sessions stay alive and `:AcpChat` brings them back) |
 | `<C-c>` | Cancel the in-flight agent turn |
 
 #### Terminal Composer Controls (`t` mode)
@@ -215,29 +217,23 @@ Opening `:AcpChat` (`<leader>aa`) leverages your existing workspace rather than 
 ### Chat UI Layout
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│  [src/main.rs]  [ai-chat-1.md*]            ← buffer tabs │
-├──────────────────────────────────────────────────────────┤
-│  acp-chat [1*] · CR/gf:goto file  gd:goto symbol  i:input│
-├──────────────────────────────────────────────────────────┤
-│ # AI Chat #1                                             │
-│                                                          │
-│  session ready (id=abc123)                               │
-│   ────────────────────────────────────────               │
-│ │ you:                                                   │
-│ │ Fix the error in src/main.rs                           │
-│   ────────────────────────────────────────               │
-│   ▸ read_file (path: src/main.rs)                        │
-│   ◂ read_file (result: src/main.rs:1-42 of 42)           │
-│   ▸ edit_file (path: src/main.rs)                        │
-│   ◂ edit_file (result: Edited src/main.rs at line 42...) │
-│   ────────────────────────────────────────               │
-│   Fixed the type mismatch in `parse_header` at           │
-│   src/main.rs:42:5.                                      │
-│   [queued #1] Now run cargo test                         │
-├──────────────────────────────────────────────────────────┤
-│ [chat 1 · streaming · 1 queued] (Enter:queue ^G:steer) > │
-└──────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────┐
+│  [src/main.rs]  [src/lib.rs]                         ← buffer tabs       │
+├─────────────────────────────────┬────────────────────────────────────────┤
+│                                 │  chat 1   chat 2   +    ← chat tabs    │
+│ fn parse_header(buf: &[u8])     ├────────────────────────────────────────┤
+│     -> Result<Header> {         │ # AI Chat #1                           │
+│   ...                           │   session ready (id=abc123)            │
+│                                 │ │ you:                                 │
+│                                 │ │ Fix the error in src/main.rs         │
+│                                 │   ▸ read_file (path: src/main.rs)      │
+│                                 │   ◂ read_file (result: 1-42 of 42)     │
+│                                 │   Fixed the type mismatch in           │
+│                                 │   `parse_header` at src/main.rs:42:5.  │
+│                                 │   [queued #1] Now run cargo test       │
+│                                 ├────────────────────────────────────────┤
+│                                 │ [chat 1 · streaming · 1 queued] >      │
+└─────────────────────────────────┴────────────────────────────────────────┘
 ```
 
 #### Tool call output
@@ -380,6 +376,10 @@ require("agent-nvim").setup({
     -- global goose config, e.g.:
     --   env = { GOOSE_PROVIDER = "ollama_cloud", GOOSE_MODEL = "glm-5.1" },
     env = {},
+    -- ACP session mode to select after the session is created (optional).
+    -- Kiro CLI lists its agent profiles as modes; see "Kiro CLI as the chat
+    -- agent" below.
+    -- mode = "nvim",
   },
   chat_input_height = 6, -- height of the bottom terminal composer split (fallback when nvchad.term is absent)
   tools = {
@@ -393,6 +393,10 @@ require("agent-nvim").setup({
     hover_max_lines = 40,   -- default max lines for lsp_hover unless verbose=true
   },
   chat = {
+    layout = "split",       -- "split": own column beside the code window, with chat tabs; "main": in the code window
+    split = { position = "right", size = 0.4 }, -- split side (right|left|below|above) and size (fraction or columns/rows)
+    listed = nil,           -- list transcripts in :ls / tabufline (nil = only for layout = "main")
+    toggle_key = "<A-a>",   -- normal + terminal mode chat toggle; false disables
     show_thinking = false,  -- render agent reasoning
     markdown = true,        -- treesitter highlighting for agent messages
     live_markdown = true,   -- re-highlight while streaming
@@ -410,6 +414,44 @@ require("agent-nvim").setup({
 ```
 
 Set `acp = nil` to disable chat entirely.
+
+### Kiro CLI as the chat agent
+
+`kiro-cli acp` works as the chat agent. Kiro does not accept an appended
+system prompt over ACP, and the `--no-builtins` flag is goose-only. Instead,
+Kiro's v3 engine lists each agent profile as an ACP session mode, and
+`acp.mode` selects one when the chat session starts. A profile that allows
+only the agent-nvim tools and carries the Neovim guidance as its prompt gives
+the same result as goose with `--no-builtins`:
+
+```jsonc
+// ~/.kiro/agents/nvim.json
+{
+  "name": "nvim",
+  "description": "Neovim-only agent for agent-nvim ACP chat",
+  "prompt": "You are operating inside a live Neovim editor via the agent-nvim MCP server. Use only the agent-nvim tools ...",
+  "tools": ["@agent-nvim"],
+  "includeMcpJson": false
+}
+```
+
+```lua
+acp = { command = "kiro-cli", args = { "acp" }, mode = "nvim" },
+```
+
+Keep the profile in `~/.kiro/agents/` (not a project's `.kiro/agents/`) so it
+is found from any working directory. If the mode is not offered, the chat shows
+a warning and continues in Kiro's default agent. To skip the per-tool approval
+prompts for the Neovim tools, add an MCP rule to
+`~/.kiro/settings/permissions.yaml`:
+
+```yaml
+rules:
+  - capability: mcp
+    match: ["agent-nvim/*"]
+    exclude: ["agent-nvim/run", "agent-nvim/nvim_exec", "agent-nvim/nvim_eval", "agent-nvim/lua_exec", "agent-nvim/terminal_send"]
+    effect: allow
+```
 
 ## Connecting Clients
 

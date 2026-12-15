@@ -52,7 +52,7 @@ an agent process and gives it access back to Neovim's MCP tools.
         args = { "acp", "--no-builtins" },
         env = {},
       },
-      chat_input_height = 6,        -- Bottom terminal composer height
+      chat_input_height = 6,        -- Composer height (rows)
       tools = {
         buflisted = true,           -- List auto-opened buffers in :ls/tabufline
         dedicated_tab = false,      -- Open agent file splits in a separate tab when no code window exists
@@ -129,12 +129,18 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 ==============================================================================
 4. CHAT                                                         *agent-nvim-chat*
 
-The chat UI uses a workspace-native dual-window layout driven by ACP:
-  1. A listed, read-only (`modifiable = false`) transcript buffer in your main
-     buffer area (selectable as a normal buffer tab in NvChad's `tabufline`).
-  2. A bottom terminal input composer window (reusing `nvchad.term` `"bo sp"`
-     when available, or a `botright` terminal split), allowing you to type,
-     queue follow-up prompts while the LLM streams, or steer mid-turn.
+The chat UI uses a two-window layout driven by ACP. With the default
+`chat.layout = "split"`:
+  1. A read-only (`modifiable = false`) transcript window split off the code
+     window (`chat.split`, right side by default). Its winbar holds a tab for
+     each chat and a `+` tab; click to switch chats or start a new one.
+     Transcripts stay out of `:ls` and NvChad's `tabufline` unless
+     `chat.listed = true`. File and symbol jumps open in the code window.
+  2. A terminal input composer at the bottom of the chat column, allowing you
+     to type, queue follow-up prompts while the LLM streams, or steer mid-turn.
+With `chat.layout = "main"` the transcript is a listed buffer in the main
+code window and the composer reuses the bottom terminal slot (`nvchad.term`
+`"bo sp"` when available, or a `botright` terminal split).
 
 TRANSCRIPT KEYBINDINGS (normal mode):~
 
@@ -143,9 +149,9 @@ TRANSCRIPT KEYBINDINGS (normal mode):~
     gd          Goto function/symbol definition (LSP workspace/symbol + search)
     za / zo/zc  Toggle / expand / collapse tool result output under cursor
     zR / zM     Expand / collapse all tool result outputs in transcript
-    i / a       Focus the bottom terminal prompt composer
+    i / a       Focus the terminal prompt composer
     ]b / [b     Jump to next / previous block (message, tool card, status)
-    q           Hide composer and restore code buffer
+    q           Hide the chat (sessions stay alive; :AcpChat reopens)
     <C-c>       Cancel the in-flight agent turn
 
 TERMINAL COMPOSER CONTROLS (terminal mode):~
@@ -166,6 +172,7 @@ GLOBAL KEYBINDINGS:~
 
     <leader>aa  Open the chat workspace
     <leader>at  Toggle the chat workspace
+    <A-a>       Toggle the chat (normal and terminal mode; `chat.toggle_key`)
 
 MULTIPLE SESSIONS:~
 
@@ -182,6 +189,10 @@ fenced code blocks), and no emoji prefixes are shown. Configure via
 
     setup({
       chat = {
+        layout = "split",       -- "split" (own column + chat tabs) | "main"
+        split = { position = "right", size = 0.4 }, -- side and size
+        listed = nil,           -- list transcripts in :ls (nil = main only)
+        toggle_key = "<A-a>",   -- n/t-mode chat toggle; false disables
         show_thinking = false,  -- show agent reasoning messages
         markdown = true,        -- treesitter markdown highlighting
         emoji = false,          -- emoji icons on status/tool/plan lines
