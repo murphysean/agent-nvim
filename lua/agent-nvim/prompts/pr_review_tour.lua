@@ -9,7 +9,7 @@ prompts.register("pr-review-tour", {
   arguments = {
     {
       name = "target",
-      description = "What to review: a branch name (compared against current), a commit range ('abc..def'), or 'staged' for staged changes. Defaults to comparing against main/master.",
+      description = "What to review: base branch/ref to compare against the current HEAD using merge-base semantics. Defaults to origin/HEAD, main, or master.",
       required = false,
     },
     {
@@ -24,54 +24,28 @@ prompts.register("pr-review-tour", {
     },
   },
 }, function(args)
-  local target = args.target or ""
   local style = args.style or "thorough"
   local persona = args.persona or "mentor"
 
-  local cwd = vim.fn.getcwd()
-
-  -- Detect the default branch if no target specified
-  if target == "" then
-    local main = vim.trim(vim.fn.system("git rev-parse --verify main 2>/dev/null"))
-    if vim.v.shell_error == 0 then
-      target = "main"
-    else
-      local master = vim.trim(vim.fn.system("git rev-parse --verify master 2>/dev/null"))
-      if vim.v.shell_error == 0 then
-        target = "master"
-      else
-        target = "HEAD~5"
-      end
-    end
+  local scope, scope_err = require("agent-nvim.review_scope").resolve_branch({ base = args.target })
+  if not scope then
+    error(scope_err)
+  end
+  if scope.empty then
+    error(string.format("no committed branch changes versus %s", scope.base_ref))
   end
 
-  -- Current branch
-  local current_branch = vim.trim(vim.fn.system("git rev-parse --abbrev-ref HEAD 2>/dev/null") or "")
-
-  -- Get the diff stat for overview
-  local diff_stat = vim.fn.system(string.format("git diff --stat %s 2>/dev/null", target))
-  if vim.v.shell_error ~= 0 then
-    diff_stat = "(unable to compute diff stat)"
+  local target = scope.base_ref
+  local current_branch = scope.head_name or scope.head_ref
+  local cwd = scope.repo_root
+  local diff_stat = scope.stat ~= "" and scope.stat or "(no diff)"
+  local changed_files = scope.files
+  local diff_shortstat = scope.shortstat
+  local commit_log_lines = {}
+  for _, c in ipairs(scope.commits) do
+    table.insert(commit_log_lines, string.format("%s %s", c.short, c.subject))
   end
-
-  -- Get list of changed files with status
-  local diff_files_raw = vim.fn.system(string.format("git diff --name-status %s 2>/dev/null", target))
-  local changed_files = {}
-  for line in (diff_files_raw or ""):gmatch("[^\n]+") do
-    local status, path = line:match("^(%S+)%s+(.+)$")
-    if status and path then
-      table.insert(changed_files, { status = status, path = path })
-    end
-  end
-
-  -- Get commit log between target and HEAD
-  local commit_log = vim.fn.system(string.format("git log --oneline %s..HEAD 2>/dev/null", target))
-  if vim.v.shell_error ~= 0 then
-    commit_log = ""
-  end
-
-  -- Count total insertions/deletions
-  local diff_shortstat = vim.trim(vim.fn.system(string.format("git diff --shortstat %s 2>/dev/null", target)) or "")
+  local commit_log = table.concat(commit_log_lines, "\n")
 
   -- Check for PR metadata via gh (if available)
   local pr_title = ""
@@ -190,7 +164,11 @@ prompts.register("pr-review-tour", {
     "floating narration card as the user steps with `]t` / `[t`.",
     "",
     "### Phase 1: Research & Enrich",
-    "1. Inspect the diff (`run` → `git diff " .. target .. "`) and read changed files as needed.",
+    "1. Inspect the diff (`run` → `git diff --no-color "
+      .. scope.merge_base
+      .. " "
+      .. scope.head_oid
+      .. "`) and read changed files as needed.",
     "2. Use Neovim's intelligence to enrich your analysis:",
     "   - `lsp_references` — who else calls changed functions? Are callers affected?",
     "   - `lsp_hover` — did type signatures change?",
@@ -235,7 +213,7 @@ prompts.register("pr-review-tour", {
     ':wincmd p                        " jump back to current version',
     "```",
     "",
-    "To get old file content: `run` → `git show " .. target .. ":<filepath>`",
+    "To get old file content: `run` → `git show " .. scope.merge_base .. ":<filepath>`",
     "",
     "## Presentation Polish",
     "- Use emoji in notify messages for visual flair: 🎬 🔍 ✅ ⚠️ ❌ 🏗️ 🎯 📝 🔐 🎉",

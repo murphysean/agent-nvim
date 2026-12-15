@@ -74,6 +74,11 @@ require("agent-nvim").setup({
   review_edits = true,          -- Show diff review UI before applying edit_file/write_file
   review_via_client = true,     -- 2026-07-28 clients that declare `elicitation` approve edits over MRTR instead
   log_level = "info",           -- Event broadcast level: "debug", "info", "warning", "error"
+  code_review = {
+    default_base = nil,         -- nil = origin/HEAD, then main/master
+    tour = "ask",               -- "ask" | "always" | "never"
+    offer_chat = true,          -- Offer a contextual follow-up chat
+  },
 })
 ```
 
@@ -95,6 +100,9 @@ single-instance setups.
 | `:McpSample`       | Send a sampling/createMessage request    |
 | `:McpAutoComplete` | AI code completion at cursor (normal/visual) |
 | `:McpGenSnippets [ft]` | Generate project-local LuaSnip snippets for a filetype |
+| `:AgentReviewBranch [base]` | Review committed branch changes against a base and open an editable Markdown review |
+| `:AgentReviewTour [base]` | Compatibility alias: review the branch and start the tour automatically |
+| `:AgentReviewChat` | Open a follow-up chat seeded with the current review/tour context |
 | `:AcpChat`         | Open the ACP chat window                 |
 | `:AcpChatToggle`   | Toggle chat window (session stays alive) |
 | `:AcpChatNew`      | Start a new chat session                 |
@@ -152,6 +160,39 @@ require("luasnip.loaders.from_lua").lazy_load({ paths = { "./.luasnippets" } })
 
 Unlike the keybind, `:McpGenSnippets` also works with the ACP backend: it uses a
 sampling-capable client when one is connected, otherwise `acp.command`.
+
+### Branch review (`:AgentReviewBranch`)
+
+`<leader>ab` (or `:AgentReviewBranch [base]`) reviews the current branch's
+**committed** changes against a base branch. The scope is resolved
+deterministically in Neovim, not inferred by the agent:
+
+1. Resolve the base (explicit argument, `code_review.default_base`,
+   `origin/HEAD`, `origin/main`, `main`, `origin/master`, or `master`).
+2. Compute `git merge-base <base> HEAD` and review exactly
+   `git diff <merge-base> <head>`.
+3. Exclude working-tree edits and commits that exist only on the base branch.
+
+The agent researches the change and returns a complete Markdown review, which
+opens in an editable scratch buffer named `agent-review://<branch>-<id>.md`.
+The buffer is never written automatically; use `:w path` to save it, or keep
+working from it. Once the review is ready, Neovim can offer:
+
+- **Start interactive tour** — asks the same agent session to call
+  `tour_start` with the review's findings and the resolved `review_id`.
+- **Open follow-up chat** — focuses the originating chat, or creates a new one
+  seeded with the exact scope, current review Markdown, and tour stops.
+- **Not now** — leave the review buffer open.
+
+`code_review.tour` controls the tour offer: `"ask"` (default), `"always"`
+(skip the menu and request the tour), or `"never"` (no tour action).
+`code_review.offer_chat = false` hides the follow-up chat offer.
+
+`:AgentReviewTour [base]` is the compatibility alias for the old command and
+starts with `tour = "always"`. `:AgentReviewChat` opens a contextual chat for
+the review in the current buffer, the active tour, or the latest review.
+Chats can ask for tours at any time; all tours use the same `tour_start`
+engine.
 
 ### blink.cmp Integration
 
@@ -591,6 +632,8 @@ Agent workflow templates exposed via `prompts/list`. These provide rich, context
 | `diagnostic-repair` | Systematic diagnostic resolution — dependency-ordered, with verification. |
 | `navigate` | Guided code exploration — traces paths via LSP, sets marks, populates quickfix. |
 | `context-switch` | Resume or transition work context — reads buffers, marks, jumplist, git state. |
+| `pr-review-tour` | Interactive PR/branch review tour using exact merge-base scope and `tour_start`. |
+| `pr-review-report` | Generate an interactive PR review report using exact merge-base scope. |
 
 ## Tools
 
@@ -699,7 +742,10 @@ Available placeholders include: `{filepath}`, `{filetype}`, `{cursor_line}`, `{c
 boots throwaway headless Neovim instances from the working tree and drives
 them over HTTP, covering both protocol eras, `subscriptions/listen` and
 request-stream progress, server shutdown, MRTR, and the shipped edit-review
-flow end to end. It needs only `nvim` and `python3`.
+flow end to end. The `review_flow` suite also exercises branch-scope
+resolution, editable review buffers, chat completion callbacks, tour
+metadata, and follow-up chats with a deterministic fake ACP agent. It needs
+only `nvim` and `python3`.
 
 ```sh
 tests/conformance/run.sh              # every suite

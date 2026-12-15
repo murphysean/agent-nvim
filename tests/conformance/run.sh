@@ -6,7 +6,7 @@
 # touches your running Neovim.
 #
 # usage: run.sh [--keep] [suite ...]
-#   suites: eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue chat_ui
+#   suites: eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue chat_ui review_flow
 #   --keep  leave the per-suite logs and ready files behind
 set -uo pipefail
 
@@ -21,7 +21,7 @@ fi
 if [ $# -gt 0 ]; then
   SUITES=("$@")
 else
-  SUITES=(eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue chat_ui)
+  SUITES=(eras subscriptions shutdown mrtr tools_buffers tools_condensed acp_queue chat_ui review_flow)
 fi
 
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agent-nvim-conformance.XXXXXX")
@@ -187,6 +187,34 @@ suite_chat_ui() {
   stop_nvim
 }
 
+suite_review_flow() {
+  # Prepare the merge-base fixture before Neovim starts in this workspace.
+  local dir=$RUN_DIR/review-flow
+  mkdir -p "$dir/ws"
+  git -C "$dir/ws" init -q -b main
+  git -C "$dir/ws" config user.email "conformance@example.com"
+  git -C "$dir/ws" config user.name "agent-nvim conformance"
+  git -C "$dir/ws" config commit.gpgsign false
+  printf 'base\n' >"$dir/ws/base.txt"
+  git -C "$dir/ws" add base.txt
+  git -C "$dir/ws" commit -q -m "base commit"
+  git -C "$dir/ws" checkout -q -b feature
+  printf 'one\ntwo\nthree\n' >"$dir/ws/feature.txt"
+  git -C "$dir/ws" add feature.txt
+  git -C "$dir/ws" commit -q -m "feature work"
+  git -C "$dir/ws" checkout -q main
+  printf 'main only\n' >"$dir/ws/main_only.txt"
+  git -C "$dir/ws" add main_only.txt
+  git -C "$dir/ws" commit -q -m "main advances"
+  git -C "$dir/ws" checkout -q feature
+  printf 'one\ntwo\nthree\ndirty\n' >"$dir/ws/feature.txt"
+
+  boot review-flow "$MODERN" || return 1
+  run_suite review_flow "$URL"
+  record "review_flow" $?
+  stop_nvim
+}
+
 for suite in "${SUITES[@]}"; do
   case $suite in
     eras) suite_eras ;;
@@ -197,8 +225,9 @@ for suite in "${SUITES[@]}"; do
     tools_condensed) suite_tools_condensed ;;
     acp_queue) suite_acp_queue ;;
     chat_ui) suite_chat_ui ;;
+    review_flow) suite_review_flow ;;
     *)
-      echo "unknown suite: $suite (eras|subscriptions|shutdown|mrtr|tools_buffers|tools_condensed|acp_queue|chat_ui)"
+      echo "unknown suite: $suite (eras|subscriptions|shutdown|mrtr|tools_buffers|tools_condensed|acp_queue|chat_ui|review_flow)"
       STATUS=1
       ;;
   esac

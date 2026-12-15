@@ -84,6 +84,33 @@ local function sync_live_context(chat, cb)
   end)
 end
 
+local function capture_agent_chunk(chat, text, message_id)
+  local capture = chat.turn_capture
+  if not capture or text == "" then
+    return
+  end
+  local key = (type(message_id) == "string" and message_id ~= "") and message_id or "__default__"
+  if not capture.messages[key] then
+    capture.messages[key] = ""
+    table.insert(capture.order, key)
+  end
+  capture.messages[key] = capture.messages[key] .. text
+end
+
+local function final_turn_text(chat)
+  local capture = chat.turn_capture
+  if not capture then
+    return ""
+  end
+  for i = #capture.order, 1, -1 do
+    local text = capture.messages[capture.order[i]]
+    if text and vim.trim(text) ~= "" then
+      return text
+    end
+  end
+  return ""
+end
+
 local function start_turn(chat, item)
   if not chat or not chat.session then
     return
@@ -93,6 +120,7 @@ local function start_turn(chat, item)
   chat.steering_cancel = false
   chat.queue_paused = false
   chat.needs_sep = true
+  chat.turn_capture = { messages = {}, order = {} }
 
   ui.render_queue(chat)
   ui.append_user_prompt(chat, text, { mode = item.mode })
@@ -119,6 +147,14 @@ local function start_turn(chat, item)
 
         ui.end_turn(chat)
         chat.needs_sep = true
+
+        if type(item.on_done) == "function" then
+          local final_text = final_turn_text(chat)
+          local cb_ok, cb_err = pcall(item.on_done, err, stop_reason, final_text, chat)
+          if not cb_ok then
+            ui.append_status(chat, "turn completion callback error: " .. tostring(cb_err))
+          end
+        end
 
         if was_manual_cancel and #(chat.pending_queue or {}) > 0 then
           chat.queue_paused = true
@@ -175,7 +211,9 @@ local function on_status(chat, state, info)
       ui.append_status(chat, "agent initialized, creating session...")
     elseif state == "ready" then
       ui.append_status(chat, "session ready (id=" .. tostring(info and info.sessionId or "?") .. ")")
-      ui.focus_prompt()
+      if not chat.background then
+        ui.focus_prompt()
+      end
       drain_queue(chat)
     elseif state == "error" then
       ui.append_status(chat, "error: " .. vim.inspect(info))
@@ -189,6 +227,12 @@ local function on_status(chat, state, info)
 end
 
 local function on_update(chat, params)
+  local update = params and params.update or {}
+  if update.sessionUpdate == "agent_message_chunk" then
+    local text = update.content and update.content.text or ""
+    capture_agent_chunk(chat, text, update.messageId)
+  end
+
   vim.schedule(function()
     -- Temporarily hide the bottom queue preview while appending streamed text
     -- so new chunks always appear above the pending-queue footer.
@@ -251,9 +295,12 @@ function M.new(opts)
     steering_cancel = false,
     manual_cancel = false,
     queue_paused = false,
+    background = opts.show == false,
   }
   sessions.add(chat)
-  sessions.set_active(chat_id)
+  if not chat.background then
+    sessions.set_active(chat_id)
+  end
 
   -- Transcript navigation & workspace keymaps (buffer is modifiable=false, selectable).
   vim.keymap.set("n", "<CR>", function()
@@ -322,6 +369,7 @@ function M.new(opts)
     buffer = buf,
     callback = function()
       if sessions.get(chat_id) then
+        chat.background = false
         sessions.set_active(chat_id)
         ui.refresh_winbar()
         input.on_chat_state(chat)
@@ -405,8 +453,10 @@ end
 
 --- Send or queue a prompt text for `chat` (defaults to active chat).
 --- opts:
----   chat  (Chat|nil)   target chat (default: active chat)
----   steer (boolean)    if a turn is in flight, interrupt and steer immediately
+---   chat    (Chat|nil)    target chat (default: active chat)
+---   steer   (boolean)     if a turn is in flight, interrupt and steer immediately
+---   on_done (function)    called as (err, stop_reason, final_text, chat) when
+---                         this turn finishes
 function M.send(text, opts)
   opts = opts or {}
   local chat = opts.chat or sessions.active()
@@ -417,13 +467,14 @@ function M.send(text, opts)
   if text == "" then
     return false
   end
+  local on_done = opts.on_done
 
   chat.pending_queue = chat.pending_queue or {}
   chat.queue_paused = false
 
   -- Idle and ready: dispatch immediately (unless items are already waiting).
   if chat.session:is_ready() and not chat.session:is_busy() and #chat.pending_queue == 0 then
-    start_turn(chat, { text = text, mode = opts.steer and "steer" or "normal" })
+    start_turn(chat, { text = text, mode = opts.steer and "steer" or "normal", on_done = on_done })
     return true
   end
 
@@ -433,7 +484,7 @@ function M.send(text, opts)
     while insert_idx <= #chat.pending_queue and chat.pending_queue[insert_idx].mode == "steer" do
       insert_idx = insert_idx + 1
     end
-    table.insert(chat.pending_queue, insert_idx, { text = text, mode = "steer" })
+    table.insert(chat.pending_queue, insert_idx, { text = text, mode = "steer", on_done = on_done })
     ui.render_queue(chat)
     notify_composer_state(chat)
 
@@ -449,7 +500,7 @@ function M.send(text, opts)
   end
 
   -- Queue mode (while streaming or while still initializing).
-  table.insert(chat.pending_queue, { text = text, mode = "queue" })
+  table.insert(chat.pending_queue, { text = text, mode = "queue", on_done = on_done })
   ui.render_queue(chat)
   notify_composer_state(chat)
   if chat.session:is_ready() and not chat.session:is_busy() then
@@ -516,12 +567,30 @@ end
 
 --- Open the chat window. If no chats exist yet, create the first one.
 function M.open()
-  if not sessions.active() then
-    M.new()
-    return
+  local chat = sessions.active()
+  if not chat then
+    chat = M.new()
+  else
+    chat.background = false
+    ui.show()
+    ui.focus_prompt()
   end
+  return chat
+end
+
+--- Focus a specific chat (or the active one), creating no new session.
+function M.focus(chat)
+  chat = chat or sessions.active()
+  if not chat then
+    return nil
+  end
+  chat.background = false
+  sessions.set_active(chat.id)
   ui.show()
+  ui.refresh_winbar()
+  input.on_chat_state(chat)
   ui.focus_prompt()
+  return chat
 end
 
 --- Toggle the chat workspace (hide composer + restore code buffer if open,
@@ -536,6 +605,10 @@ end
 
 function M.next()
   sessions.next()
+  local chat = sessions.active()
+  if chat then
+    chat.background = false
+  end
   ui.show()
   ui.refresh_winbar()
   input.on_chat_state(sessions.active())
@@ -543,16 +616,22 @@ end
 
 function M.prev()
   sessions.prev()
+  local chat = sessions.active()
+  if chat then
+    chat.background = false
+  end
   ui.show()
   ui.refresh_winbar()
   input.on_chat_state(sessions.active())
 end
 
 function M.switch(chat_id)
-  if not sessions.get(chat_id) then
+  local chat = sessions.get(chat_id)
+  if not chat then
     vim.notify("acp-chat: no session " .. tostring(chat_id), vim.log.levels.WARN)
     return
   end
+  chat.background = false
   sessions.set_active(chat_id)
   ui.show()
   ui.refresh_winbar()

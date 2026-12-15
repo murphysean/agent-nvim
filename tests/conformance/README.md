@@ -12,7 +12,8 @@ tests/conformance/run.sh --keep mrtr        # keep logs and ready files
 ```
 
 Requirements: `nvim` ≥ 0.11 on `$PATH` and `python3` (3.8+, stdlib only) —
-no third-party Python packages.
+no third-party Python packages. The `review_flow` suite also uses `git` to
+build its temporary branch fixture.
 
 The runner exits non-zero if any check fails, so it doubles as a regression
 gate for protocol work.
@@ -25,6 +26,7 @@ gate for protocol work.
 | `subscriptions` | 27 | `subscriptions/listen`: `notifications/subscriptions/acknowledged` first, the `subscriptionId` `_meta` on every message, list-changed and `resourceSubscriptions` delivery, and progress notifications for a request that has its own response stream |
 | `shutdown` | 5 | the same stream, but the server stops 2.5 s in: the subscription is completed with a `complete` result and the stream closes |
 | `mrtr` | 53 | Multi Round-Trip Requests: capability gating, `input_required` + `requestState`, the retry completing the call, reject/decline outcomes, replay and tampering refusal, method/target/parameter binding, expiry, `sampling/createMessage` over the same path, the retry fields being ignored by other methods, and the shipped `edit_file`/`write_file` review end to end — including byte-exact `write_file` content |
+| `review_flow` | 85 | Branch review: merge-base scope resolution, review records and editable Markdown buffers, chat completion callbacks and background sessions, tour metadata/linking, end-of-tour follow-up chat, and shared PR prompt scope semantics |
 
 ## How a suite runs
 

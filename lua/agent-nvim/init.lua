@@ -30,6 +30,17 @@ M.config = {
   -- true            = delegate to the client (MRTR `input_required` +
   --                   `elicitation/create`) when it declares `elicitation`.
   review_via_client = false,
+  -- Branch code review (`:AgentReviewBranch`, `<leader>ab`).
+  -- default_base: base ref to use when the command has no argument; nil
+  --               auto-detects origin/HEAD, main, or master.
+  -- tour: "ask" offers a tour after the review, "always" starts one, "never"
+  --       leaves only the review buffer.
+  -- offer_chat: offer a contextual follow-up chat after review/tour.
+  code_review = {
+    default_base = nil,
+    tour = "ask",
+    offer_chat = true,
+  },
   -- ACP chat: spawn config for the agent. Set to nil to disable.
   -- The agent runs with `--no-builtins` (enforced on every spawn path, even
   -- if overridden here): it gets ONLY the nvim tools exposed through the
@@ -343,25 +354,55 @@ function M.setup(opts)
     require("agent-nvim.tour").close()
   end, { desc = "Close the active code tour and clear highlights" })
 
-  vim.api.nvim_create_user_command("AgentReviewTour", function(cmd_opts)
-    local target = vim.trim(cmd_opts.args or "")
-    local prompt
-    if target ~= "" then
-      prompt = string.format(
-        "Review the git diff against `%s` (using git diff, read_file, lsp, and diagnostics) and launch an interactive code review tour via `tour_start` with logical stops, inline `warn`/`note`/`question` annotations, and a closing verdict summary.",
-        target
-      )
-    else
-      prompt =
-        "Review the current uncommitted/branch changes (or the active file if there is no git diff) and launch an interactive code review tour via `tour_start` with logical stops, inline `warn`/`note`/`question` annotations, and a closing verdict summary."
+  local function complete_git_refs(arglead)
+    local refs = vim.fn.systemlist({
+      "git",
+      "for-each-ref",
+      "--format=%(refname:short)",
+      "refs/heads",
+      "refs/remotes",
+    })
+    if vim.v.shell_error ~= 0 then
+      return {}
     end
-    local chat = require("agent-nvim.chat")
-    chat.open()
-    chat.send(prompt)
+    local out = {}
+    for _, ref in ipairs(refs) do
+      if arglead == "" or vim.startswith(ref, arglead) then
+        table.insert(out, ref)
+      end
+    end
+    return out
+  end
+
+  vim.api.nvim_create_user_command("AgentReviewBranch", function(cmd_opts)
+    local base = vim.trim(cmd_opts.args or "")
+    require("agent-nvim.review_flow").start({ base = base ~= "" and base or nil })
   end, {
-    desc = "Ask acp-chat to review changes and launch an interactive code tour",
+    desc = "Review committed branch changes against a base and open a review buffer",
     nargs = "?",
+    complete = complete_git_refs,
   })
+
+  -- Compatibility alias: old command now uses the same deterministic scope
+  -- resolver and asks for the tour automatically after the review.
+  vim.api.nvim_create_user_command("AgentReviewTour", function(cmd_opts)
+    local base = vim.trim(cmd_opts.args or "")
+    require("agent-nvim.review_flow").start({ base = base ~= "" and base or nil, tour = "always" })
+  end, {
+    desc = "Review a branch and launch an interactive code tour (alias)",
+    nargs = "?",
+    complete = complete_git_refs,
+  })
+
+  vim.api.nvim_create_user_command("AgentReviewChat", function()
+    require("agent-nvim.review_flow").open_context_chat()
+  end, {
+    desc = "Open a chat with the current review/tour context",
+  })
+
+  vim.keymap.set("n", "<leader>ab", function()
+    require("agent-nvim.review_flow").start()
+  end, { desc = "AI review of current branch" })
 
   vim.keymap.set("n", "<leader>aa", function()
     require("agent-nvim.chat").open()

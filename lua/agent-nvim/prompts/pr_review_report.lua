@@ -8,7 +8,7 @@ prompts.register("pr-review-report", {
   arguments = {
     {
       name = "target",
-      description = "What to review: a branch name (compared against current), a commit range ('abc..def'), or 'staged'. Defaults to comparing against main/master.",
+      description = "Base branch/ref to compare against the current HEAD using merge-base semantics. Defaults to origin/HEAD, main, or master.",
       required = false,
     },
     {
@@ -23,45 +23,27 @@ prompts.register("pr-review-report", {
     },
   },
 }, function(args)
-  local target = args.target or ""
   local focus = args.focus or "general"
   local include_tour = args.tour ~= false and args.tour ~= "false"
 
-  local cwd = vim.fn.getcwd()
-
-  -- Detect the default branch if no target specified
-  if target == "" then
-    local main = vim.trim(vim.fn.system("git rev-parse --verify main 2>/dev/null"))
-    if vim.v.shell_error == 0 then
-      target = "main"
-    else
-      local master = vim.trim(vim.fn.system("git rev-parse --verify master 2>/dev/null"))
-      if vim.v.shell_error == 0 then
-        target = "master"
-      else
-        target = "HEAD~5"
-      end
-    end
+  local scope, scope_err = require("agent-nvim.review_scope").resolve_branch({ base = args.target })
+  if not scope then
+    error(scope_err)
+  end
+  if scope.empty then
+    error(string.format("no committed branch changes versus %s", scope.base_ref))
   end
 
-  -- Current branch
-  local current_branch = vim.trim(vim.fn.system("git rev-parse --abbrev-ref HEAD 2>/dev/null") or "")
-
-  -- Get changed files
-  local diff_files_raw = vim.fn.system(string.format("git diff --name-status %s 2>/dev/null", target))
-  local changed_files = {}
-  for line in (diff_files_raw or ""):gmatch("[^\n]+") do
-    local status, path = line:match("^(%S+)%s+(.+)$")
-    if status and path then
-      table.insert(changed_files, { status = status, path = path })
-    end
+  local target = scope.base_ref
+  local current_branch = scope.head_name or scope.head_ref
+  local cwd = scope.repo_root
+  local changed_files = scope.files
+  local diff_shortstat = scope.shortstat
+  local commit_log_lines = {}
+  for _, c in ipairs(scope.commits) do
+    table.insert(commit_log_lines, string.format("%s %s", c.short, c.subject))
   end
-
-  local diff_shortstat = vim.trim(vim.fn.system(string.format("git diff --shortstat %s 2>/dev/null", target)) or "")
-  local commit_log = vim.fn.system(string.format("git log --oneline %s..HEAD 2>/dev/null", target))
-  if vim.v.shell_error ~= 0 then
-    commit_log = ""
-  end
+  local commit_log = table.concat(commit_log_lines, "\n")
 
   -- PR metadata
   local pr_title = ""
@@ -101,10 +83,14 @@ prompts.register("pr-review-report", {
     "## Phase 1: Research (use tools extensively)",
     "",
     "Before writing any report, do a deep analysis:",
-    "- Use `run` to get the full diff: `git diff " .. target .. "`",
-    "- Use `run` to get diff per file: `git diff " .. target .. " -- <filepath>`",
+    "- Use `run` to get the full diff: `git diff --no-color " .. scope.merge_base .. " " .. scope.head_oid .. "`",
+    "- Use `run` to get diff per file: `git diff --no-color "
+      .. scope.merge_base
+      .. " "
+      .. scope.head_oid
+      .. " -- <filepath>`",
     "- Use `read_file` to read the full current version of changed files",
-    "- Use `run` with `git show " .. target .. ":<filepath>` to see old versions",
+    "- Use `run` with `git show " .. scope.merge_base .. ":<filepath>` to see old versions",
     "- Use `lsp_symbols` on changed files to understand their structure",
     "- Use `lsp_references` on changed/new functions to see impact",
     "- Use `search_files` to find related code that might need updates",
@@ -199,7 +185,7 @@ prompts.register("pr-review-report", {
     "When the user presses `d`, the program should:",
     "1. Get the file path from the current section",
     "2. Open a vertical split",
-    "3. Load the base version (`git show " .. target .. ":<path>`) into a scratch buffer",
+    "3. Load the base version (`git show " .. scope.merge_base .. ":<path>`) into a scratch buffer",
     "4. Open the current version in the other split",
     "5. Run `:diffthis` on both",
     "6. Set a keymap `q` in the diff buffers to close back to the report",

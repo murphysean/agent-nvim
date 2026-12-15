@@ -41,7 +41,7 @@ function M.default_prompt()
     "- `nvim_exec`, `nvim_eval`, and `lua_exec` target the active code window by default (`context='code'`); pass `path`/`buffer` when inspecting a specific file, or `context='current'` only when intentionally targeting the focused window.",
     "- `search` with `regex=true` uses Vim very-magic (`\\v`), so `|`, `()`, and `+` work like PCRE without backslashes.",
     "- When running builds or tests in a Neovim terminal (`terminal_open`), use `terminal_wait` (with `pattern`, `idle_ms`, or `timeout`) instead of manual `sleep` + `terminal_read` polling.",
-    "- For code walkthroughs, onboarding explanations, or PR reviews, author all logical stops once and call `tour_start` so Neovim drives navigation (`]t`/`[t`), highlights, and inline annotations locally.",
+    "- For code walkthroughs, onboarding explanations, or PR reviews, author all logical stops once and call `tour_start` when the user asks for a tour (or accepts one) so Neovim drives navigation (`]t`/`[t`), highlights, and inline annotations locally.",
     review_line,
   }, "\n")
 end

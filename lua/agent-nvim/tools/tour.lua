@@ -24,6 +24,10 @@ registry.register("tour_start", {
         type = "string",
         description = "Optional git ref this tour is comparing against (e.g. 'main')",
       },
+      review_id = {
+        type = "string",
+        description = "Optional agent-nvim review ID to attach this tour to for follow-up chat context",
+      },
       stops = {
         type = "array",
         description = "Ordered list of tour stops telling a logical story through the code",

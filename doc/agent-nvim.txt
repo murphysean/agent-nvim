@@ -12,10 +12,11 @@ CONTENTS                                                    *agent-nvim-contents
     3. Commands ............................... |agent-nvim-commands|
     4. Chat ................................... |agent-nvim-chat|
     5. AI Assist .............................. |agent-nvim-assist|
-    6. Tools .................................. |agent-nvim-tools|
-    7. Resources .............................. |agent-nvim-resources|
-    8. MCP Protocol ........................... |agent-nvim-protocol|
-    9. Health Check ........................... |agent-nvim-health|
+    6. Branch Review .......................... |agent-nvim-review|
+    7. Tools .................................. |agent-nvim-tools|
+    8. Resources .............................. |agent-nvim-resources|
+    9. MCP Protocol ........................... |agent-nvim-protocol|
+    10. Health Check .......................... |agent-nvim-health|
 
 ==============================================================================
 1. INTRODUCTION                                         *agent-nvim-introduction*
@@ -43,6 +44,11 @@ an agent process and gives it access back to Neovim's MCP tools.
       review_via_client = true,     -- 2026-07-28 clients that declare
                                     -- `elicitation` approve edits over MRTR
       protocol_2026 = true,         -- Serve the stateless 2026-07-28 era too
+      code_review = {
+        default_base = nil,         -- nil = auto-detect (origin/HEAD, main, master)
+        tour = "ask",               -- "ask" | "always" | "never"
+        offer_chat = true,          -- Offer review/tour follow-up chat
+      },
       log_level = "info",           -- "debug", "info", "warning", "error"
       acp = {
         command = "goose",
@@ -126,6 +132,21 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 :AcpChatList                                                    *:AcpChatList*
     List active chat sessions.
 
+:AgentReviewBranch [base]                                  *:AgentReviewBranch*
+    Review the current branch's committed changes against [base] (or
+    `code_review.default_base`, or an auto-detected main branch). Uses
+    merge-base semantics and opens an editable Markdown review buffer.
+    Tab-completes Git refs.
+
+:AgentReviewTour [base]                                      *:AgentReviewTour*
+    Compatibility alias for `:AgentReviewBranch [base]` with
+    `code_review.tour = "always"`.
+
+:AgentReviewChat                                              *:AgentReviewChat*
+    Open a follow-up chat seeded with the current review/tour context.
+    Resolves the review from the current buffer, active tour, or latest
+    review.
+
 ==============================================================================
 4. CHAT                                                         *agent-nvim-chat*
 
@@ -172,6 +193,7 @@ GLOBAL KEYBINDINGS:~
 
     <leader>aa  Open the chat workspace
     <leader>at  Toggle the chat workspace
+    <leader>ab  Review the current branch against its base
     <A-a>       Toggle the chat (normal and terminal mode; `chat.toggle_key`)
 
 MULTIPLE SESSIONS:~
@@ -341,7 +363,61 @@ after a side-by-side diff confirmation. Load the directory once with:
 The command also works with the ACP backend, not just sampling clients.
 
 ==============================================================================
-6. TOOLS                                                       *agent-nvim-tools*
+6. BRANCH REVIEW                                              *agent-nvim-review*
+
+                                                            *code_review*
+`<leader>ab` or `:AgentReviewBranch [base]` reviews the current branch's
+COMMITTED changes against a base branch. It does not include working-tree
+edits or commits that exist only on the base branch.
+
+The base is resolved in this order:
+  1. The command's [base] argument
+  2. `code_review.default_base`
+  3. `origin/HEAD`, `origin/main`, `main`, `origin/master`, `master`
+
+Neovim then computes the exact merge base and HEAD object IDs and asks the
+agent to review `git diff <merge-base> <head>`. The agent does not infer the
+scope with an ambiguous `git diff <base>` or a `HEAD~5` fallback.
+
+REVIEW BUFFER:~
+
+The completed review is a Markdown document in a scratch buffer named
+`agent-review://<branch>-<review-id>.md`. It has `buftype=nofile`,
+`bufhidden=hide`, `filetype=markdown`, and is never written automatically.
+Edit it and use `:w path` to save a copy.
+
+When the review is ready, a menu can offer:
+  - Start interactive tour
+  - Open follow-up chat
+  - Not now
+
+`code_review.tour` controls this:
+  - "ask"     offer the tour in the menu (default)
+  - "always"  request the tour immediately after the review
+  - "never"   do not offer a tour
+
+`code_review.offer_chat = false` hides the follow-up chat action.
+
+The tour uses the same `tour_start` MCP tool as every other tour. It is
+requested from the originating ACP session and carries the `review_id`, so
+Neovim can link the review, tour, and follow-up chat. `:AgentReviewTour [base]`
+is the compatibility alias for the previous command and forces
+`tour = "always"`.
+
+FOLLOW-UP CHAT:~
+
+`:AgentReviewChat` opens a chat for the review in the current buffer, the
+active tour, or the latest review. The originating chat is reused when alive;
+otherwise a new chat is seeded with the exact Git scope, the current review
+Markdown (including your edits), and any tour stops/annotations/summary.
+At the end of a tour, Neovim offers the same follow-up chat. Chats can also
+request tours at any time.
+
+`<leader>av` remains the selection/cursor review from |agent-nvim-assist|;
+`<leader>ab` is the branch-oriented review described here.
+
+==============================================================================
+7. TOOLS                                                       *agent-nvim-tools*
 
 All tools operate buffer-first (preferring live open Neovim buffers, including
 unsaved edits, and loading unbuffered files into Neovim automatically without
@@ -362,7 +438,7 @@ Commands:     nvim_exec, nvim_eval, lua_exec, keymap_list, user_command_list,
               option_get, option_set, nvim_info, notify
 
 ==============================================================================
-7. RESOURCES                                               *agent-nvim-resources*
+8. RESOURCES                                               *agent-nvim-resources*
 
 Live editor state via MCP `resources/read`:
 
@@ -379,7 +455,7 @@ Live editor state via MCP `resources/read`:
 Resources support subscriptions — clients get notified when state changes.
 
 ==============================================================================
-8. MCP PROTOCOL                                              *agent-nvim-protocol*
+9. MCP PROTOCOL                                              *agent-nvim-protocol*
 
 The server speaks two protocol eras at once and picks one per request, so
 old and new clients can be connected at the same time.
@@ -424,7 +500,7 @@ logging): `initialize`, `ping`, `resources/subscribe`,
 with legacy clients; modern clients get the ACP backend instead.
 
 ==============================================================================
-9. HEALTH CHECK                                              *agent-nvim-health*
+10. HEALTH CHECK                                             *agent-nvim-health*
 
 Run `:checkhealth agent-nvim` to see:
 

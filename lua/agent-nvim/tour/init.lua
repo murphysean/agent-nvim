@@ -373,7 +373,7 @@ local function populate_quickfix(tour)
 end
 
 --- Start a new interactive code tour from `spec`.
---- @param spec table `{ title?: string, summary?: string, base_ref?: string, stops: table[] }`
+--- @param spec table `{ title?: string, summary?: string, base_ref?: string, review_id?: string, stops: table[] }`
 --- @return table|nil result, string|nil err
 function M.start(spec)
   if type(spec) ~= "table" then
@@ -400,6 +400,7 @@ function M.start(spec)
     title = (type(spec.title) == "string" and spec.title ~= "") and spec.title or "Code Tour",
     summary = normalize_text(spec.summary),
     base_ref = type(spec.base_ref) == "string" and spec.base_ref or nil,
+    review_id = type(spec.review_id) == "string" and spec.review_id ~= "" and spec.review_id or nil,
     stops = stops,
     index = 1,
   }
@@ -429,6 +430,20 @@ function M.start(spec)
   if not ok_go then
     M.close()
     return nil, go_err
+  end
+
+  if state.active.review_id then
+    local review_sessions = require("agent-nvim.review_sessions")
+    local record = review_sessions.get(state.active.review_id)
+    if record then
+      record.tour_started = true
+      record.tour = {
+        title = state.active.title,
+        base_ref = state.active.base_ref,
+        stops = stops,
+        summary = state.active.summary,
+      }
+    end
   end
 
   return {
@@ -481,6 +496,19 @@ function M.goto_stop(idx)
   return true
 end
 
+local function offer_review_followup()
+  if not state.active or not state.active.review_id then
+    return
+  end
+  local review_id = state.active.review_id
+  vim.schedule(function()
+    local ok, review_flow = pcall(require, "agent-nvim.review_flow")
+    if ok and review_flow.on_tour_complete then
+      review_flow.on_tour_complete(review_id)
+    end
+  end)
+end
+
 --- Advance to the next stop (or summary card at the end of the tour).
 function M.next()
   if not state.active then
@@ -499,9 +527,11 @@ function M.next()
     state.showing_summary = true
     state.card_visible = true
     render_card()
+    offer_review_followup()
     return true
   end
   vim.notify("AgentTour: reached final stop (:AgentTourClose to finish)", vim.log.levels.INFO)
+  offer_review_followup()
   return false
 end
 
@@ -598,7 +628,15 @@ function M.ask(question)
       range,
       vim.trim(q)
     )
-    require("agent-nvim.chat").send(msg)
+    if tour.review_id then
+      local ok, review_flow = pcall(require, "agent-nvim.review_flow")
+      if ok and review_flow.ask_about_review(tour.review_id, msg) then
+        return
+      end
+    end
+    local chat = require("agent-nvim.chat")
+    chat.open()
+    chat.send(msg)
   end
 
   if type(question) == "string" and vim.trim(question) ~= "" then
@@ -619,6 +657,7 @@ function M.save(path)
     title = state.active.title,
     summary = state.active.summary,
     base_ref = state.active.base_ref,
+    review_id = state.active.review_id,
     stops = state.active.stops,
   })
   local ok_w, err = pcall(vim.fn.writefile, { encoded }, abs)
@@ -659,6 +698,9 @@ function M.status()
     index = tour.index,
     total = #tour.stops,
     showing_summary = state.showing_summary,
+    review_id = tour.review_id,
+    summary = tour.summary,
+    stops = tour.stops,
     stop = stop and {
       title = stop.title,
       file = stop.file,
