@@ -72,8 +72,10 @@ require("agent-nvim").setup({
   auto_start = true,            -- Start server when Neovim launches
   allow_code_execution = true,  -- Enable lua_exec, nvim_exec, nvim_eval, run (set false to disable)
   review_edits = true,          -- Show diff review UI before applying edit_file/write_file
-  review_via_client = true,     -- 2026-07-28 clients that declare `elicitation` approve edits over MRTR instead
+  review_new_files = false,     -- Also prompt before creating brand-new files
+  review_via_client = false,    -- 2026-07-28: also ask elicitation-capable clients to approve edits over MRTR (default: in-buffer review)
   log_level = "info",           -- Event broadcast level: "debug", "info", "warning", "error"
+  protocol_2026 = true,         -- Serve the stateless 2026-07-28 era too (set false for handshake-only legacy)
   code_review = {
     default_base = nil,         -- nil = origin/HEAD, then main/master
     tour = "ask",               -- "ask" | "always" | "never"
@@ -89,7 +91,13 @@ instances don't collide. Discover the URL for the current instance with
 Set `port = 3000` for a fixed port if you need a stable URL for legacy
 single-instance setups.
 
+Run `:checkhealth agent-nvim` to verify the install: it reports the active
+protocol eras, whether the server is up, connected sessions and subscriptions,
+edit-review mode, AI-assist availability, the ACP agent, and active chats.
+
 ## Commands
+
+### MCP server
 
 | Command            | Description                              |
 |--------------------|------------------------------------------|
@@ -98,20 +106,76 @@ single-instance setups.
 | `:McpStatus`       | Show server status and session count     |
 | `:McpUrl`          | Print the MCP server URL (`:McpUrl!` copies to clipboard) |
 | `:McpSample`       | Send a sampling/createMessage request    |
-| `:McpAutoComplete` | AI code completion at cursor (normal/visual) |
-| `:McpGenSnippets [ft]` | Generate project-local LuaSnip snippets for a filetype |
-| `:AgentReviewBranch [base]` | Review committed branch changes against a base and open an editable Markdown review |
-| `:AgentReviewTour [base]` | Compatibility alias: review the branch and start the tour automatically |
-| `:AgentReviewChat` | Open a follow-up chat seeded with the current review/tour context |
+
+### Sampling / AI assist
+
+| Command            | Description                              |
+|--------------------|------------------------------------------|
+| `:McpAutoComplete [hint]` | AI code completion at cursor (normal/visual) |
+| `:McpGenSnippets [filetype]` | Generate project-local LuaSnip snippets for a filetype |
+
+### Edit review
+
+See [Edit review](#edit-review) below.
+
+| Command            | Description                              |
+|--------------------|------------------------------------------|
+| `:McpReviewAccept` | Accept the pending edit in the review buffer |
+| `:McpReviewAcceptAll` | Accept now and auto-accept future edits this session |
+| `:McpReviewReject [reason]` | Reject the pending edit, optionally with a reason for the agent |
+| `:McpReviewFocus`  | Focus the edit-review window             |
+
+### ACP chat
+
+| Command            | Description                              |
+|--------------------|------------------------------------------|
 | `:AcpChat`         | Open the ACP chat window                 |
 | `:AcpChatToggle`   | Toggle chat window (session stays alive) |
 | `:AcpChatNew`      | Start a new chat session                 |
 | `:AcpChatNext`     | Switch to next chat session              |
 | `:AcpChatPrev`     | Switch to previous chat session          |
-| `:AcpChatSwitch`   | Switch to a specific chat session by ID  |
-| `:AcpChatCancel`   | Cancel the in-flight agent turn          |
-| `:AcpChatClose`    | Close the active chat session            |
+| `:AcpChatSwitch`   | Switch to a specific chat session by ID (`<id>`) |
 | `:AcpChatList`     | List active chat sessions                |
+| `:AcpChatSend`     | Send or queue a prompt in the active session |
+| `:AcpChatSteer`    | Interrupt the in-flight turn and steer immediately |
+| `:AcpChatCancel`   | Cancel the in-flight agent turn          |
+| `:AcpChatContext`  | Preview the live Neovim context sent with each chat turn     |
+| `:AcpChatClose`    | Close the active chat session            |
+
+### Code tours
+
+See [Code tours](#code-tours) below. Most of these act on the currently active tour.
+
+| Command            | Description                              |
+|--------------------|------------------------------------------|
+| `:AgentTourNext`   | Jump to the next tour stop (same as `]t`) |
+| `:AgentTourPrev`   | Jump to the previous tour stop (`[t`)    |
+| `:AgentTourGoto`   | Jump to a 1-based stop number (`<n>`)    |
+| `:AgentTourList`   | List stops; pick one to jump to          |
+| `:AgentTourToggle` | Toggle the tour card's visibility        |
+| `:AgentTourFocus`  | Focus the tour card window               |
+| `:AgentTourAsk`    | Ask the chat agent about the current stop (`[question]`) |
+| `:AgentTourSave`   | Save the active tour to a JSON file (`[file]`, defaults to `./agent-tour.json`) |
+| `:AgentTourLoad`   | Load and start a saved JSON tour (`<file>`) |
+| `:AgentTourClose`  | Close the tour                           |
+
+### Branch review
+
+| Command            | Description                              |
+|--------------------|------------------------------------------|
+| `:AgentReviewBranch [base]` | Review committed branch changes against a base and open an editable Markdown review |
+| `:AgentReviewTour [base]` | Compatibility alias: review the branch and start the tour automatically |
+| `:AgentReviewChat` | Open a follow-up chat seeded with the current review/tour context |
+
+### Verification helpers
+
+These spawn real agent processes; they exist for development and
+troubleshooting rather than daily use.
+
+| Command            | Description                              |
+|--------------------|------------------------------------------|
+| `:McpAcpTest`      | Spawn `goose acp --no-builtins` and run one prompt end-to-end (verification) |
+| `:McpBridgeTest`   | Verify the stdio bridge round-trip (initialize handshake) without a live agent |
 
 ## AI Assist (Sampling)
 
@@ -161,6 +225,35 @@ require("luasnip.loaders.from_lua").lazy_load({ paths = { "./.luasnippets" } })
 Unlike the keybind, `:McpGenSnippets` also works with the ACP backend: it uses a
 sampling-capable client when one is connected, otherwise `acp.command`.
 
+### Edit review
+
+`edit_file` and `write_file` never write silently. Unless `review_edits =
+false`, each proposed change opens as a diff in a scratch buffer for you to
+decide:
+
+| Key | Action |
+|-----|--------|
+| `a` | Accept the edit |
+| `A` | Accept and auto-accept all remaining edits this session |
+| `r` | Reject the edit |
+| `R` | Reject with a reason — the reason is sent back to the agent |
+| `e` | Edit the proposed text inline before applying |
+
+`:McpReviewAccept`, `:McpReviewAcceptAll`, `:McpReviewReject [reason]`, and
+`:McpReviewFocus` do the same from the command line.
+
+- `review_new_files = true` additionally gates `write_file` creation of new
+  files; by default only edits to existing files are reviewed (overwriting a
+  brand-new file has nothing to diff against).
+- Multiple pending edits are queued — the review buffer footer shows how many
+  are waiting (`+N queued`) and each is reviewed in turn. Rejections are
+  reported back to the agent, which can adjust rather than blindly retry.
+- For 2026-07-28 clients that declare `elicitation`, `review_via_client = true`
+  routes the decision through MRTR (`elicitation/create`) instead of the
+  in-buffer UI. All other clients — and everything by default — keep the
+  in-buffer review. Note the in-buffer review also works while an agent is
+  blocked waiting on the edit.
+
 ### Branch review (`:AgentReviewBranch`)
 
 `<leader>ab` (or `:AgentReviewBranch [base]`) reviews the current branch's
@@ -193,6 +286,40 @@ starts with `tour = "always"`. `:AgentReviewChat` opens a contextual chat for
 the review in the current buffer, the active tour, or the latest review.
 Chats can ask for tours at any time; all tours use the same `tour_start`
 engine.
+
+### Code tours
+
+A tour is an interactive, zero-latency code walkthrough: the agent authors
+all stops in one `tour_start` call, and Neovim handles the rest — jumping
+between files, highlighting line ranges, populating the quickfix list, and
+rendering a floating narration card. Navigation happens locally, with no LLM
+round-trip per stop.
+
+Agents normally start tours themselves (e.g. after a review), but you can
+drive everything from the keyboard:
+
+| Key / Command | Action |
+|---------------|--------|
+| `]t` / `[t` | Next / previous stop (global; the previous bindings are restored on close) |
+| `n` / `p` | Next / previous stop (inside the tour card) |
+| `l` | List stops and pick one |
+| `?` | Ask the chat agent about the current stop |
+| `q` | Close the tour |
+| `<Esc>` | Return focus to the code window |
+| `:AgentTourNext` / `:AgentTourPrev` | Next / previous stop |
+| `:AgentTourGoto {n}` | Jump to stop number `n` |
+| `:AgentTourList` | List stops |
+| `:AgentTourToggle` / `:AgentTourFocus` | Hide/show or focus the card |
+| `:AgentTourAsk [question]` | Ask about the current stop from the chat |
+| `:AgentTourSave [file]` / `:AgentTourLoad <file>` | Persist / restore a tour as JSON (`save` defaults to `./agent-tour.json`) |
+| `:AgentTourClose` | Close the tour |
+
+Tours started from a branch review are linked to its review record
+(`review_id`), so `:AgentTourAsk` and `:AgentReviewChat` can seed the chat
+with the full review context. `:AgentTourSave` / `:AgentTourLoad` round-trip
+the `review_id` as well.
+
+Agent-facing tools: `tour_start`, `tour_status`, `tour_close`.
 
 ### blink.cmp Integration
 
@@ -248,12 +375,18 @@ Opening `:AcpChat` (`<leader>aa`) splits the code window and gives the chat its 
 | `Up` / `Down` | Recall previous prompts from history |
 | `Ctrl-C` | Clear current draft if non-empty, otherwise cancel the in-flight turn |
 | `<C-w>k` / `h` / `l` | Jump directly to adjacent editor/transcript windows from Terminal mode |
-| `/steer <msg>` | Interrupt current turn and steer immediately |
+| `/steer <msg>` (`/s`) | Interrupt current turn and steer immediately |
+| `/queue <msg>` (`/q`) | Queue a prompt to run after the current turn |
+| `/cancel` (`/stop`) | Cancel the in-flight turn |
 | `/pop` | Pop the most recently queued prompt back into the composer for editing |
-| `/resume` / `/clear-queue` | Resume a paused queue (after manual cancel) or clear all queued prompts |
+| `/resume` | Resume a paused queue (after a manual cancel) |
+| `/clear-queue` (`/clearq`) | Clear all queued prompts |
 | `/new` / `/next` / `/prev` | Create or cycle chat sessions |
 | `/thinking` | Toggle agent reasoning visibility |
-| `/help` | Show composer shortcuts |
+| `/context [on\|off\|toggle]` | Toggle live editor-context injection for the active chat |
+| `/exit` (`/hide`, `/quit`) | Hide the chat (the session stays alive) |
+| `/close` | Close the active chat session |
+| `/help` (`/h`, `/?`) | Show composer shortcuts |
 
 ### Chat UI Layout
 
@@ -421,6 +554,24 @@ require("agent-nvim").setup({
     -- Kiro CLI lists its agent profiles as modes; see "Kiro CLI as the chat
     -- agent" below.
     -- mode = "nvim",
+    -- System prompt guidance for chat sessions. mode: "append" (default —
+    -- layer on top of the agent's own prompt) | "set" (replace) | "off".
+    -- `extra` adds your own instructions (string or function returning one).
+    system_prompt = {
+      mode = "append",        -- "append" | "set" | "off"
+      extra = nil,            -- e.g. "Prefer the nvim tools over shell for file work."
+    },
+    -- Live Neovim context snapshot (active buffer, cursor, Treesitter scope,
+    -- LSP outline, open buffers, diagnostics) injected under a keyed slot
+    -- before each turn. /context in the composer toggles it per chat.
+    live_context = {
+      enabled = true,
+      max_buffers = 15,
+      max_diagnostics = 10,
+      max_symbols = 25,
+      include_lsp = true,
+      include_treesitter = true,
+    },
   },
   chat_input_height = 6, -- height of the bottom terminal composer split (fallback when nvchad.term is absent)
   tools = {
@@ -442,10 +593,14 @@ require("agent-nvim").setup({
     markdown = true,        -- treesitter highlighting for agent messages
     live_markdown = true,   -- re-highlight while streaming
     emoji = false,          -- prefix lines with icons
+    -- Render each tool call as "Tool Call:" / "Tool Result:" lines instead of
+    -- single rewritten lines (default true; see tool_cards for the card layout)
+    tool_output = true,
     tool_cards = true,        -- ruled cards with ▸ / ◂ arrows per batch
     tool_preview_lines = 3,   -- preview lines shown when fold_tool_output = false
     fold_tool_output = true,  -- collapse tool results to 1 line by default (za/zR/zM to expand)
     card_arrows = true,     -- show the ▸ / ◂ direction arrows
+    step_separator = "─",   -- rule between agent-loop steps (only shown with tool_cards = false)
     rule_width = 40,        -- rule length, in characters
     rule_indent = 2,        -- indent before each rule
     rule_char = "─",        -- rule character, or "" to disable rules
@@ -521,7 +676,7 @@ Or add to `.claude/settings.json`:
 claude mcp list
 ```
 
-You should see `neovim` with status "connected" and all 43 tools listed.
+You should see `neovim` with status "connected" and all 48 tools listed.
 
 ### Kiro CLI
 
@@ -610,7 +765,7 @@ answered with SSE rather than plain JSON.
 
 | Capability   | Status | Notes |
 |-------------|--------|-------|
-| Tools        | 43 tools | Full editor control |
+| Tools        | 48 tools | Full editor control |
 | Resources    | 17 static + 3 templates | Live editor state; `resources/subscribe` (legacy) or `subscriptions/listen` (2026-07-28) |
 | Prompts      | 8 prompts | Neovim-specific agent workflows |
 | Completions  | Supported | Autocomplete for resource URIs and prompt args |
@@ -681,6 +836,13 @@ Agent workflow templates exposed via `prompts/list`. These provide rich, context
 ### Terminal
 - `terminal_open` — Open an integrated terminal
 - `terminal_send` — Send commands to a terminal
+- `terminal_read` — Read recent scrollback and running/exit status from a terminal buffer
+- `terminal_wait` — Wait for a terminal to exit, match a pattern, or go idle (no manual polling)
+
+### Tours
+- `tour_start` — Start an interactive code tour (all stops in one call)
+- `tour_status` — Report the active tour and current stop
+- `tour_close` — Close the active tour
 
 ### Commands & Options
 - `nvim_exec` — Run any Ex command
@@ -765,13 +927,13 @@ CI runs it on every push and pull request alongside `stylua --check`.
 └─────────────┘                                └─────────────┘
        │                                             │
    GET /mcp (SSE)                              vim.api / vim.lsp
-   ◀── notifications                           vim.fn / vim.loop
+   ◀── notifications                           vim.fn / vim.uv
        │                                             │
   sampling/createMessage ──▶ LLM ──▶ response  autocommands →
   (AI assist features)                         event broadcast
 ```
 
-The plugin uses Neovim's built-in libuv bindings (`vim.loop`) to run an HTTP server directly in the editor process. All tool handlers execute on the main Neovim thread via `vim.schedule`, ensuring safe access to the API.
+The plugin uses Neovim's built-in libuv bindings (`vim.uv`) to run an HTTP server directly in the editor process. All tool handlers execute on the main Neovim thread via `vim.schedule`, ensuring safe access to the API.
 
 **Sampling flow:** When you trigger an AI assist command (`<leader>ac`, etc.), the plugin sends a `sampling/createMessage` request over the existing SSE connection to the client. The client routes it to its LLM provider and returns the response. This means you get AI features using whatever model/provider the client is configured with — no separate API key needed in Neovim.
 

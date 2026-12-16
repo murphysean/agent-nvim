@@ -13,10 +13,12 @@ CONTENTS                                                    *agent-nvim-contents
     4. Chat ................................... |agent-nvim-chat|
     5. AI Assist .............................. |agent-nvim-assist|
     6. Branch Review .......................... |agent-nvim-review|
-    7. Tools .................................. |agent-nvim-tools|
-    8. Resources .............................. |agent-nvim-resources|
-    9. MCP Protocol ........................... |agent-nvim-protocol|
-    10. Health Check .......................... |agent-nvim-health|
+    7. Edit Review ............................ |agent-nvim-editreview|
+    8. Code Tours ............................. |agent-nvim-tour|
+    9. Tools .................................. |agent-nvim-tools|
+    10. Resources ............................. |agent-nvim-resources|
+    11. MCP Protocol .......................... |agent-nvim-protocol|
+    12. Health Check .......................... |agent-nvim-health|
 
 ==============================================================================
 1. INTRODUCTION                                         *agent-nvim-introduction*
@@ -27,7 +29,10 @@ Neovim instance and get full editor control: buffers, LSP, diagnostics,
 navigation, terminals, and more.
 
 The plugin also includes an ACP (Agent Client Protocol) chat UI that spawns
-an agent process and gives it access back to Neovim's MCP tools.
+an agent process and gives it access back to Neovim's MCP tools, plus an
+interactive branch review flow (|agent-nvim-review|), code tours
+(|agent-nvim-tour|), and an in-buffer edit review (|agent-nvim-editreview|)
+that lets you approve or reject agent edits before they are applied.
 
 ==============================================================================
 2. SETUP                                                       *agent-nvim-setup*
@@ -41,8 +46,9 @@ an agent process and gives it access back to Neovim's MCP tools.
       allow_code_execution = true,  -- Enable lua_exec, run, etc.
       review_edits = true,          -- Diff review before applying edits to existing files
       review_new_files = false,     -- Also prompt before creating brand-new files
-      review_via_client = true,     -- 2026-07-28 clients that declare
-                                    -- `elicitation` approve edits over MRTR
+      review_via_client = false,    -- 2026-07-28 clients that declare
+                                    -- `elicitation` approve edits over MRTR;
+                                    -- false = always use the in-buffer review
       protocol_2026 = true,         -- Serve the stateless 2026-07-28 era too
       code_review = {
         default_base = nil,         -- nil = auto-detect (origin/HEAD, main, master)
@@ -57,6 +63,16 @@ an agent process and gives it access back to Neovim's MCP tools.
         -- even if you pass args = { "acp" } yourself.
         args = { "acp", "--no-builtins" },
         env = {},
+        mode = nil,                 -- Kiro CLI: agent profile to select
+        system_prompt = { mode = "append", extra = nil },
+        live_context = {
+          enabled = true,           -- inject a Neovim context snapshot per turn
+          max_buffers = 15,
+          max_diagnostics = 10,
+          max_symbols = 25,
+          include_lsp = true,
+          include_treesitter = true,
+        },
       },
       chat_input_height = 6,        -- Composer height (rows)
       tools = {
@@ -79,6 +95,8 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 ==============================================================================
 3. COMMANDS                                                 *agent-nvim-commands*
 
+MCP SERVER:~
+
 :McpStart                                                          *:McpStart*
     Start the MCP server.
 
@@ -94,6 +112,8 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 :McpSample [{text}]                                              *:McpSample*
     Send a sampling/createMessage request to the connected client.
 
+SAMPLING / AI ASSIST:~
+
 :McpAutoComplete [{hint}]                                  *:McpAutoComplete*
     AI code completion at cursor. Supports a range for visual mode.
 
@@ -101,6 +121,22 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
     Generate LuaSnip snippets for a filetype from the project's own
     conventions and write them to `.luasnippets/<filetype>.lua`.
     Prompts with a diff before replacing an existing file.
+
+EDIT REVIEW:~
+
+:McpReviewAccept                                        *:McpReviewAccept*
+    Accept the pending edit in the review buffer.
+
+:McpReviewAcceptAll                                  *:McpReviewAcceptAll*
+    Accept the pending edit and auto-accept all further edits this session.
+
+:McpReviewReject [{reason}]                            *:McpReviewReject*
+    Reject the pending edit; the optional reason is sent to the agent.
+
+:McpReviewFocus                                          *:McpReviewFocus*
+    Jump to the window and line of the pending edit review.
+
+ACP CHAT:~
 
 :AcpChat                                                            *:AcpChat*
     Open the ACP chat window. Creates a session if none exist.
@@ -117,8 +153,11 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 :AcpChatPrev                                                    *:AcpChatPrev*
     Switch to the previous chat session.
 
-:AcpChatCancel                                                *:AcpChatCancel*
-    Cancel the in-flight turn of the active chat session.
+:AcpChatSwitch {id}                                        *:AcpChatSwitch*
+    Switch to a specific chat session by ID (see |:AcpChatList|).
+
+:AcpChatList                                                    *:AcpChatList*
+    List active chat sessions.
 
 :AcpChatSend {text}                                             *:AcpChatSend*
     Send a prompt immediately if idle, or queue it if a turn is streaming.
@@ -126,11 +165,52 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
 :AcpChatSteer {text}                                           *:AcpChatSteer*
     Interrupt the in-flight turn and immediately steer the active chat session.
 
+:AcpChatCancel                                                *:AcpChatCancel*
+    Cancel the in-flight turn of the active chat session.
+
+:AcpChatContext                                              *:AcpChatContext*
+    Preview the live Neovim context snapshot injected with each chat turn
+    (active buffer, cursor, symbols, open buffers, diagnostics). The
+    `/context` composer command toggles injection per chat.
+
 :AcpChatClose                                                  *:AcpChatClose*
     Close the active chat session and terminate its agent.
 
-:AcpChatList                                                    *:AcpChatList*
-    List active chat sessions.
+CODE TOURS:~
+
+:AgentTourNext                                                *:AgentTourNext*
+    Jump to the next tour stop (same as `]t`).
+
+:AgentTourPrev                                                *:AgentTourPrev*
+    Jump to the previous tour stop (same as `[t`).
+
+:AgentTourGoto {n}                                            *:AgentTourGoto*
+    Jump to the 1-based stop number {n}.
+
+:AgentTourList                                                *:AgentTourList*
+    List the stops of the active tour and pick one to jump to.
+
+:AgentTourToggle                                            *:AgentTourToggle*
+    Show or hide the floating narration card without closing the tour.
+
+:AgentTourFocus                                              *:AgentTourFocus*
+    Focus the floating narration card (for scrolling long explanations).
+
+:AgentTourAsk [{question}]                                     *:AgentTourAsk*
+    Ask the chat agent about the current tour stop.
+
+:AgentTourSave [{file}]                                      *:AgentTourSave*
+    Save the active tour (title, summary, stops, review link) as JSON.
+    Defaults to `./agent-tour.json`.
+
+:AgentTourLoad {file}                                        *:AgentTourLoad*
+    Load and start a saved JSON tour.
+
+:AgentTourClose                                              *:AgentTourClose*
+    Close the active tour, clear highlights, restore the previous quickfix
+    list, and restore the previous `]t` / `[t` mappings.
+
+BRANCH REVIEW:~
 
 :AgentReviewBranch [base]                                  *:AgentReviewBranch*
     Review the current branch's committed changes against [base] (or
@@ -146,6 +226,19 @@ When `port = 0`, each Neovim instance gets a unique port. Discover it with
     Open a follow-up chat seeded with the current review/tour context.
     Resolves the review from the current buffer, active tour, or latest
     review.
+
+VERIFICATION HELPERS:~
+
+These spawn real agent processes; they exist for development and
+troubleshooting, not daily use.
+
+:McpAcpTest [{prompt}]                                       *:McpAcpTest*
+    Spawn `goose acp --no-builtins` and run one prompt end-to-end to verify
+    the agent pipeline. Prints the streamed session updates.
+
+:McpBridgeTest                                               *:McpBridgeTest*
+    Verify the stdio bridge round-trip (initialize handshake) without a live
+    agent. Useful for checking the bridge without spawning one.
 
 ==============================================================================
 4. CHAT                                                         *agent-nvim-chat*
@@ -179,15 +272,23 @@ TERMINAL COMPOSER CONTROLS (terminal mode):~
 
     <CR>        Send prompt when idle, or Queue follow-up while streaming
     <C-g>       Steer immediately (cancels active turn and sends steering msg)
-    <C-j>       Insert literal newline (or useAlt-Enter / trailing `\` + Enter)
+    <C-j>       Insert literal newline (or Alt-Enter / trailing `\` + Enter)
     <Up>/<Down> Recall prompt history
     <C-c>       Clear draft if non-empty, otherwise cancel active turn
     <C-w>k/h/l  Navigate directly to editor/transcript windows
-    /steer ...  Interrupt current turn and steer immediately
+    /steer      Interrupt current turn and steer immediately (/s)
+    /queue      Queue a prompt to run after the current turn (/q)
+    /cancel     Cancel the in-flight turn (/stop)
     /pop        Pop last queued prompt back into composer for editing
     /resume     Resume a paused queue after manual cancel
-    /clear-queue Drop all queued prompts
-    /new /next /prev /thinking /help
+    /clear-queue Drop all queued prompts (/clearq)
+    /new        Start a new chat session
+    /next /prev  Cycle between chat sessions
+    /thinking   Toggle agent reasoning visibility
+    /context    Toggle live Neovim context injection (/context on\|off\|toggle)
+    /exit       Hide the chat (session stays alive) (/hide, /quit)
+    /close      Close the active session and terminate its agent
+    /help       Show composer shortcuts (/h, /?)
 
 GLOBAL KEYBINDINGS:~
 
@@ -218,8 +319,10 @@ fenced code blocks), and no emoji prefixes are shown. Configure via
         show_thinking = false,  -- show agent reasoning messages
         markdown = true,        -- treesitter markdown highlighting
         emoji = false,          -- emoji icons on status/tool/plan lines
+        tool_output = true,     -- two-line "Tool Call:"/"Tool Result:" rendering
         tool_cards = true,      -- ruled cards with arrows
         tool_preview_lines = 3, -- result lines shown inside a card
+        fold_tool_output = true, -- collapse tool results to one line (za/zR/zM)
         card_arrows = true,     -- show the direction arrows
         rule_width = 40,        -- rule length in characters
         rule_indent = 2,        -- indent before each rule
@@ -253,11 +356,11 @@ applied on top of it via extmarks, so the highlighting can be recomputed in
 place without altering the text.
 
 By default the message is re-highlighted as it streams (throttled). Set
-|live_markdown = false| to leave the text raw while it arrives and apply
+`live_markdown = false` to leave the text raw while it arrives and apply
 markdown once when the message is complete.
 
-Setting |markdown = false| restores the legacy emoji-prefixed, plain-text
-streaming. Setting |emoji = true| adds emoji icons to status, plan, and tool
+Setting `markdown = false` restores the legacy emoji-prefixed, plain-text
+streaming. Setting `emoji = true` adds emoji icons to status, plan, and tool
 lines (the message body stays raw markdown when markdown is enabled).
 
 TOOL CALL OUTPUT:~
@@ -290,7 +393,7 @@ source-text arguments such as `old_string` and `new_string`. Summaries and
 previews are clipped to the window's text width, so no line ever wraps.
 Failures render as `◂ tool (failed: <message>)`.
 
-Set |tool_cards = false| for plain `Tool Call:` / `Tool Result:` lines.
+Set `tool_cards = false` for plain `Tool Call:` / `Tool Result:` lines.
 
 LAYOUT, CARDS AND SEPARATORS:~
 
@@ -325,7 +428,7 @@ Rules mark the edges of each block:
 The turn's reasoning and message sit between the prompt's card and the first
 tool card, which is why the agent's reply reads as belonging to your message.
 
-With |tool_cards = false| there are no tool cards, so a rule is instead drawn at
+With `tool_cards = false` there are no tool cards, so a rule is instead drawn at
 each agent-loop step (a new assistant messageId), keeping the steps visible.
 
     setup({
@@ -417,7 +520,80 @@ request tours at any time.
 `<leader>ab` is the branch-oriented review described here.
 
 ==============================================================================
-7. TOOLS                                                       *agent-nvim-tools*
+7. EDIT REVIEW                                         *agent-nvim-editreview*
+
+`edit_file` and `write_file` never write silently. Unless `review_edits =
+false`, each proposed change opens as a diff in a scratch buffer for you to
+decide:
+
+    a       Accept the edit
+    A       Accept and auto-accept all further edits this session
+    r       Reject the edit
+    R       Reject with a reason — the reason is sent back to the agent
+    e       Edit the proposed text inline before applying
+
+`:McpReviewAccept`, `:McpReviewAcceptAll`, `:McpReviewReject [{reason}]`, and
+`:McpReviewFocus` do the same from the command line (see
+|agent-nvim-commands|).
+
+- `review_new_files = true` additionally gates `write_file` creation of new
+  files (default: only edits to existing files are reviewed).
+- Concurrent edits are queued; the review buffer footer shows how many are
+  waiting (`+N queued`) and each is reviewed in turn.
+- Rejections are reported back to the agent, which can adjust rather than
+  blindly retry.
+- For 2026-07-28 clients that declare `elicitation`, `review_via_client =
+  true` routes the decision through MRTR (`elicitation/create`) instead of the
+  in-buffer UI. All other clients — and everything by default — keep the
+  in-buffer review.
+
+==============================================================================
+8. CODE TOURS                                               *agent-nvim-tour*
+
+A tour is an interactive, zero-latency code walkthrough: the agent authors
+all stops in one `tour_start` call and Neovim jumps between files, highlights
+line ranges, populates the quickfix list, and renders a floating narration
+card. Navigation happens locally, with no LLM round-trip per stop.
+
+GLOBAL KEYS:~
+
+    ]t    Next stop
+    [t    Previous stop
+
+These are saved on tour start and restored when the tour closes.
+
+TOUR CARD KEYS (normal mode, inside the card):~
+
+    n / p    Next / previous stop
+    l        List stops and pick one to jump to
+    ?        Ask the chat agent about the current stop
+    q        Close the tour
+    <Esc>    Return focus to the code window
+
+COMMANDS:~
+
+    :AgentTourNext / :AgentTourPrev    next / previous stop
+    :AgentTourGoto {n}                 jump to stop number {n}
+    :AgentTourList                     list stops
+    :AgentTourToggle                   show/hide the narration card
+    :AgentTourFocus                    focus the narration card
+    :AgentTourAsk [{question}]         ask the chat about the current stop
+    :AgentTourSave [{file}]            save tour JSON (default ./agent-tour.json)
+    :AgentTourLoad {file}              load and start a saved tour
+    :AgentTourClose                    close the tour
+
+TOURS FROM A REVIEW:~
+
+Tours started from a branch review carry the review's `review_id`, so the
+follow-up chat can be seeded with the review context (see
+|agent-nvim-review|). `:AgentTourSave` / `:AgentTourLoad` round-trip the
+`review_id` as well.
+
+AGENT-FACING TOOLS: `tour_start`, `tour_status`, `tour_close` (agents author
+tours; you navigate them).
+
+==============================================================================
+9. TOOLS                                                       *agent-nvim-tools*
 
 All tools operate buffer-first (preferring live open Neovim buffers, including
 unsaved edits, and loading unbuffered files into Neovim automatically without
@@ -434,28 +610,44 @@ LSP:          lsp_get_clients, lsp_goto_definition, lsp_references, lsp_hover,
 Quickfix:     quickfix_set, quickfix_get, loclist_set
 Windows:      window_list, window_split, window_close, tab_list
 Terminal:     terminal_open, terminal_send, terminal_read, terminal_wait
+Tours:        tour_start, tour_status, tour_close
 Commands:     nvim_exec, nvim_eval, lua_exec, keymap_list, user_command_list,
               option_get, option_set, nvim_info, notify
 
-==============================================================================
-8. RESOURCES                                               *agent-nvim-resources*
-
-Live editor state via MCP `resources/read`:
-
-    nvim://buffers             All open buffers
-    nvim://buffer/current      Current buffer contents
-    nvim://buffer/{id}         Buffer by number
-    nvim://selection           Visual selection
-    nvim://cursor              Cursor with context
-    nvim://diagnostics         All diagnostics
-    nvim://symbols             Document symbols
-    nvim://quickfix            Quickfix list
-    nvim://git/status          Git branch and status
-
-Resources support subscriptions — clients get notified when state changes.
+48 tools in total.
 
 ==============================================================================
-9. MCP PROTOCOL                                              *agent-nvim-protocol*
+10. RESOURCES                                              *agent-nvim-resources*
+
+Live editor state via MCP `resources/read`. 17 static resources and 3
+templates:
+
+    nvim://buffers               All open buffers with metadata
+    nvim://buffer/current        Current buffer contents
+    nvim://buffer/{id}           Buffer by number              (template)
+    nvim://selection             Visual selection
+    nvim://cursor                Cursor with surrounding context
+    nvim://diagnostics           Diagnostics for all open buffers
+    nvim://diagnostics/{bufnr}   Diagnostics for a buffer      (template)
+    nvim://symbols               Document symbols
+    nvim://quickfix              Quickfix list
+    nvim://jumplist              Jump list
+    nvim://loclist               Location list
+    nvim://marks                 Marks
+    nvim://changelist            Change list
+    nvim://autocmds              Registered autocmds
+    nvim://options               Key editor options
+    nvim://plugins               Loaded plugins
+    nvim://keymaps/{mode}        Keymaps for a mode (n, i, v, ...) (template)
+    nvim://cwd                   Working directory and file listing
+    nvim://git/status            Git branch and status
+    nvim://roots                 Client-declared project roots
+
+Resources support subscriptions — clients get notified when state changes
+(legacy: `resources/subscribe`; 2026-07-28: `subscriptions/listen`).
+
+==============================================================================
+11. MCP PROTOCOL                                              *agent-nvim-protocol*
 
 The server speaks two protocol eras at once and picks one per request, so
 old and new clients can be connected at the same time.
@@ -500,7 +692,7 @@ logging): `initialize`, `ping`, `resources/subscribe`,
 with legacy clients; modern clients get the ACP backend instead.
 
 ==============================================================================
-10. HEALTH CHECK                                             *agent-nvim-health*
+12. HEALTH CHECK                                          *agent-nvim-health*
 
 Run `:checkhealth agent-nvim` to see:
 

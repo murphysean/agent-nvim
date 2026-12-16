@@ -72,7 +72,6 @@ M.config = {
       include_treesitter = true,
     },
   },
-  chat_height = 15,
   -- Height (in lines) of the bottom terminal input composer window.
   chat_input_height = 6,
   -- Tool behavior & condensed-output defaults.
