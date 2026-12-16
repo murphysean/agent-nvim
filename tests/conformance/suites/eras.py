@@ -10,11 +10,25 @@ that a legacy client sees an unchanged 2025-11-25 server.
 
 import base64
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 
 from probe import LEGACY_MV, META_SERVER_INFO, MV, OMIT, main  # noqa: E402
+
+
+def plugin_version():
+    """Read the version the plugin reports, so CI doesn't hard-code a release."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "lua", "agent-nvim", "version.lua")
+    with open(path) as handle:
+        match = re.search(r'return\s+"([^"]+)"', handle.read())
+    if not match:
+        raise SystemExit(f"could not read version from {path}")
+    return match.group(1)
+
+
+EXPECTED_VERSION = plugin_version()
 
 
 def body_for(method, params=None, id=1):
@@ -39,7 +53,7 @@ def modern(client, check):
     check.check("ttlMs 3600000", r.get("ttlMs") == 3600000, r.get("ttlMs"))
     check.check("cacheScope public", r.get("cacheScope") == "public", r.get("cacheScope"))
     info = ((r.get("_meta") or {}).get(META_SERVER_INFO)) or {}
-    check.check("serverInfo name+version", info.get("name") == "neovim-mcp" and info.get("version") == "1.1.0", info)
+    check.check("serverInfo name+version", info.get("name") == "neovim-mcp" and info.get("version") == EXPECTED_VERSION, (info, EXPECTED_VERSION))
     check.check("no Mcp-Session-Id header", "mcp-session-id" not in headers, headers.keys())
     caps = r.get("capabilities") or {}
     check.check("capabilities.tools present", "tools" in caps, caps)
@@ -58,7 +72,7 @@ def modern(client, check):
     check.check("cacheScope public", r.get("cacheScope") == "public", r.get("cacheScope"))
     check.check("tools non-empty", isinstance(r.get("tools"), list) and len(r["tools"]) > 0, len(r.get("tools") or []))
     info = ((r.get("_meta") or {}).get(META_SERVER_INFO)) or {}
-    check.check("_meta.serverInfo", info.get("version") == "1.1.0", info)
+    check.check("_meta.serverInfo", info.get("version") == EXPECTED_VERSION, (info, EXPECTED_VERSION))
     check.check("no Mcp-Session-Id header", "mcp-session-id" not in headers, headers.keys())
 
     check.section("header validation")
@@ -207,7 +221,7 @@ def legacy(client, check):
     session_id = headers.get("mcp-session-id")
     check.check("legacy initialize 200", status == 200, (status, payload))
     check.check("legacy negotiates 2025-11-25", r.get("protocolVersion") == LEGACY_MV, r.get("protocolVersion"))
-    check.check("legacy returns serverInfo 1.1.0", (r.get("serverInfo") or {}).get("version") == "1.1.0")
+    check.check("legacy returns serverInfo version", (r.get("serverInfo") or {}).get("version") == EXPECTED_VERSION)
     check.check("legacy mints Mcp-Session-Id", bool(session_id), headers.keys())
     check.check("legacy result has no resultType", "resultType" not in r, list(r.keys()))
     check.check("legacy caps keep resources.subscribe", ((r.get("capabilities") or {}).get("resources") or {}).get("subscribe") is True)
